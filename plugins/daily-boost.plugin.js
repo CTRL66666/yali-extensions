@@ -15,12 +15,13 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '2.0.0'
+  var VERSION = '2.1.0'
   var PID = 'daily-boost'
   var NS = 'db-'
   var K_HISTORY = 'dbHistory'     // 每日快照（一条/天）
   var K_MOTTO = 'dbCustomMotto'   // 自定义每日一句
   var K_CFG = 'dbConfig'
+  var K_COACH = 'dbCoach'   // AI 状态教练（缓存，带数据指纹）
   var MAX_HISTORY = 180
   var DAY = 86400000
   var MOTIS = [
@@ -218,6 +219,130 @@
       out.push({ level: 'info', title: '还没有足够历史可判断', body: '每天记一条快照，' + Math.max(0, 4 - hist.length) + ' 天后这里会给出有依据的变化判断。' })
     }
     return out.slice(0, 6)
+  }
+
+  /* ══════════════ 3.5 AI 状态教练（2026-11-28 新增） ══════════════
+   *
+   * 这个插件之前只会说"距考 24 天、今天 1/3、心情 6/10" —— 全是复述。
+   * 用户要的是"我现在这个状态该怎么调"。让 AI 读**心情+任务+节律**这三条本机历史，
+   * 给一次状态判断与接下来两天怎么安排。
+   *
+   * 特别注意：心情是敏感数据，只发分数不发备注原文。
+   */
+
+  function coachKey(hist) {
+    var last = hist.length ? hist[hist.length - 1] : null
+    return (last ? last.day : 'none') + '|' + hist.length
+  }
+  function coachGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_COACH) : null } catch (e) { }
+    return (got && typeof got === 'object' && got.at) ? got : null
+  }
+  function coachSave(ctx, o) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_COACH, o) } catch (e) { }
+    return o
+  }
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+
+  function coachInput(S) {
+    var hist = S.hist.slice(-10)
+    var lines = []
+    lines.push('逐日快照（日期|剩余天数|任务完成/总数|心情分）：')
+    hist.forEach(function (r) {
+      lines.push(r.day + '|' + num(r.left) + '|' + num(r.done) + '/' + num(r.total)
+        + '|' + (r.mood == null ? '未记录' : num(r.mood)))
+    })
+    var today = S.d
+    lines.push('')
+    lines.push('当前：距考研 ' + today.left + ' 天，连续打卡 ' + today.streak + ' 天，'
+      + '今日任务 ' + today.done + '/' + today.total + '，今日心情 '
+      + (today.mood && today.mood.mood != null ? num(today.mood.mood) + '/10' : '未记录') + '。')
+    return lines.join('\n')
+  }
+
+  function askCoach(ctx, root, S) {
+    if (!aiReady(ctx)) { S.coachErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'; render(root, ctx, S); return }
+    if (S.coachBusy) return
+    S.coachBusy = true; S.coachErr = ''
+    render(root, ctx, S)
+    var sys = '你是考研状态教练。用户给你逐日快照：剩余天数、任务完成数、心情分（0-10）。'
+      + '你要判断的是**状态趋势**，不是学习量。只输出 JSON，不要 markdown：'
+      + '{"state":"当前状态判断（≤30字，如「任务在推但情绪在掉」）",'
+      + '"evidence":"支撑这个判断的具体数字（1-2句，必须引用快照里的值）",'
+      + '"risk":"如果这样下去最可能出什么问题（1-2句）",'
+      + '"plan":["接下来两天怎么安排，2-3条，要具体到时段或任务类型"]}'
+      + '严格纪律：心情未记录时不许猜情绪；数据少于 4 天就说"样本不足"，不要编趋势；'
+      + '不许写"调整心态""保持积极"这类无法执行的话；plan 要能当天照做。'
+    var usr = coachInput(S) + '\n\n请给出状态判断与这两天怎么安排。'
+    try {
+      ctx.ai.json(sys, usr, { ctx: 'plugin.ai' }).then(function (r) {
+        S.coachBusy = false
+        var o = (r && typeof r === 'object') ? r : {}
+        if (!o.state && !o.evidence) {
+          S.coachErr = 'AI 这次没给出可用结果（结构不完整）。可以再点一次。'
+          render(root, ctx, S); return
+        }
+        var rec = { at: Date.now(), key: coachKey(S.hist),
+          state: String(o.state || ''), evidence: String(o.evidence || ''),
+          risk: String(o.risk || ''),
+          plan: Array.isArray(o.plan) ? o.plan.map(String).slice(0, 4) : [] }
+        coachSave(ctx, rec)
+        S.coach = rec
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.coachBusy = false
+        S.coachErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 80)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.coachBusy = false
+      S.coachErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 80)
+      render(root, ctx, S)
+    }
+  }
+
+  function viewCoach(ctx, S) {
+    var out = []
+    var r = S.coach
+    var stale = r && r.key !== coachKey(S.hist)
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<h4 style="margin:0">' + I('cpBrain', 'AI') + ' 状态教练</h4>'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-coach">' + (S.coachBusy ? '判断中…' : (r ? '重新判断' : '看我现在状态')) + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</div>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '今日/心情/里程/节律四个视图全部本地计算，不配 AI 也能用。'
+        + '状态教练是把心情与任务趋势交给模型判断"该松还是该紧"。</div></div>')
+    }
+    if (S.coachErr) out.push('<div class="' + NS + 'note warn"><div><b>没能判断</b>' + esc(S.coachErr) + '</div></div>')
+    if (r) {
+      if (stale) out.push('<div class="' + NS + 'note info"><div><b>基于旧快照</b>数据变了，建议重新判断一次。</div></div>')
+      out.push('<div class="' + NS + 'note ' + (num(S.d.mood && S.d.mood.mood) <= 4 ? 'warn' : 'good') + '" style="border-left-width:4px">'
+        + '<div><b>' + esc(r.state || '—') + '</b>' + esc(r.evidence || '') + '</div></div>')
+      if (r.risk) out.push('<div class="' + NS + 'note warn"><div><b>要留意的风险</b>' + esc(r.risk) + '</div></div>')
+      if (r.plan.length) {
+        out.push('<h4 style="margin:12px 0 6px;font-size:12.5px">接下来两天</h4>'
+          + r.plan.map(function (x, i) {
+            return '<div class="' + NS + 'row"><span>' + (i + 1) + '. ' + esc(x) + '</span></div>'
+          }).join(''))
+      }
+      out.push('<p class="' + NS + 'sub" style="font-size:11px;margin-top:10px">生成于 '
+        + esc(new Date(r.at).toLocaleString()) + '</p>')
+    } else if (aiReady(ctx) && !S.coachBusy) {
+      out.push('<div class="' + NS + 'sub">还没有判断。点右上角，AI 会读最近 10 天的心情与任务趋势，'
+        + '判断你现在的状态该松还是该紧。</div>')
+    }
+    out.push('</section>')
+    out.push('<section class="' + NS + 'card"><h4>送进 AI 的是什么</h4>'
+      + '<p class="' + NS + 'sub" style="margin:0;line-height:1.8;font-size:11.5px">'
+      + '只发日期、剩余天数、任务完成数、心情分数。**不发心情备注原文**、不发任务标题。'
+      + '判断结果存本机，最多一份。</p></section>')
+    return out.join('')
   }
 
   /* ══════════════ 4. 样式 ══════════════ */
@@ -491,15 +616,32 @@
     return out.join('')
   }
 
+  /** 说明合并：口径 / 字段字典 合成一页（两个都在讲"这个数字哪来的"）。 */
+  function viewDocs(ctx, S) {
+    var sec = S.docSec || 'source'
+    var SECS = [
+      { k: 'source', t: '数字口径', f: viewSource },
+      { k: 'dict', t: '字段字典', f: viewDict },
+    ]
+    var cur = SECS.filter(function (x) { return x.k === sec })[0] || SECS[0]
+    var out = ['<div class="' + NS + 'subnav">'
+      + SECS.map(function (x) {
+        return '<button class="' + NS + 'subtab' + (x.k === cur.k ? ' on' : '') + '" data-act="doc" data-v="' + x.k + '">'
+          + esc(x.t) + '</button>'
+      }).join('') + '</div>']
+    try { out.push(cur.f(ctx, S)) } catch (e) { out.push('<div class="' + NS + 'sub">渲染失败：' + esc((e && e.message) || e) + '</div>') }
+    return out.join('')
+  }
+
   var VIEWS = [
     { k: 'today', t: '今日', f: viewToday },
+    { k: 'coach', t: 'AI 状态教练', f: viewCoach },
     { k: 'mood', t: '心情', f: viewMood },
+    { k: 'rhythm', t: '节律', f: viewRhythm },
     { k: 'journey', t: '里程', f: viewJourney },
     { k: 'history', t: '历史', f: viewHistory },
     { k: 'config', t: '设置', f: viewConfig },
-    { k: 'rhythm', t: '节律', f: viewRhythm },
-    { k: 'source', t: '口径', f: viewSource },
-    { k: 'dict', t: '字段字典', f: viewDict },
+    { k: 'docs', t: '说明', f: viewDocs },
   ]
 
   /* ══════════════ 6. Shell ══════════════ */
@@ -511,6 +653,7 @@
     try { if (ctx && ctx.keep && typeof ctx.keep.get === 'function') v = ctx.keep.get('dbView') || v } catch (e) { }
     return {
       d: d, hist: hist, insights: insightsOf(d, hist),
+      coach: coachGet(ctx), coachBusy: false, coachErr: '',
       view: VIEWS.some(function (x) { return x.k === v }) ? v : 'today',
     }
   }
@@ -549,6 +692,8 @@
       render(root, ctx, S)
       return
     }
+    if (act === 'doc') { S.docSec = value; render(root, ctx, S); return }
+    if (act === 'ai-coach') { askCoach(ctx, root, S); return }
     if (act === 'go') {
       try { if (ctx.api && typeof ctx.api.go === 'function') ctx.api.go(value); else if (ctx.api && typeof ctx.api.goTool === 'function') ctx.api.goTool(value) } catch (e) { }
       return

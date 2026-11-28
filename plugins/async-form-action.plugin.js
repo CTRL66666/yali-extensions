@@ -25,7 +25,7 @@
 
   /* ══════════════ 0. 常量 ══════════════ */
 
-  var VERSION = '2.0.0'
+  var VERSION = '2.1.0'
   var PID = 'async-form-action'
   var NS = 'af-'
   var DEF_MAX = 10
@@ -1016,12 +1016,124 @@
     return out.join('')
   }
 
+  /* ══════════════ 6.5 AI 任务拆解（2026-11-28 新增） ══════════════
+   *
+   * 这个插件的核心是"批量加任务"，但用户真正的难点在**写对内容**：
+   * 「复习高数」这种任务加了也不会做。让 AI 把一句笼统目标拆成
+   * 3-5 条可执行任务（带科目与数量），一键填进表单。
+   *
+   * 纪律：AI 只**填草稿**，绝不直接落库 —— 用户必须先看到再按"执行"。
+   */
+
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+  function planGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_PLAN) : null } catch (e) { }
+    return (got && typeof got === 'object' && got.at) ? got : null
+  }
+  function planSave(ctx, o) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_PLAN, o) } catch (e) { }
+    return o
+  }
+
+  function askPlan(ctx, root, S, goal) {
+    if (!aiReady(ctx)) { S.planErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'; render(root, ctx, S); return }
+    var g = String(goal || '').trim()
+    if (!g) { S.planErr = '先写一句你想达成的目标（比如「三天内补完定积分应用」）。'; render(root, ctx, S); return }
+    if (S.planBusy) return
+    S.planBusy = true; S.planErr = ''
+    render(root, ctx, S)
+    var sys = '你是考研任务拆解器。用户给一句笼统目标，你要拆成**当天就能做完**的具体任务。'
+      + '只输出 JSON，不要 markdown：'
+      + '{"tasks":[{"text":"任务内容，含具体范围，≤30字","subject":"math|eng|pol|major","count":数字}],'
+      + '"why":"为什么这样拆（1-2句）"}'
+      + '纪律：每条任务必须能在 2 小时内完成；不许出现「复习」「巩固」这类无范围动词；'
+      + 'count 是重复份数（题目数量或页数），一般 1-3；最多给 5 条。'
+    var usr = '目标：' + g + '\n\n请拆成可执行任务。'
+    try {
+      ctx.ai.json(sys, usr, { ctx: 'plugin.ai' }).then(function (r) {
+        S.planBusy = false
+        var o = (r && typeof r === 'object') ? r : {}
+        var list = Array.isArray(o.tasks) ? o.tasks : []
+        list = list.filter(function (x) { return x && String(x.text || '').trim() })
+          .slice(0, 5).map(function (x) {
+            var sub = String(x.subject || 'math')
+            if (['math', 'eng', 'pol', 'major'].indexOf(sub) < 0) sub = 'math'
+            return { text: String(x.text).trim().slice(0, 60), subject: sub,
+              count: Math.max(1, Math.min(9, Math.round(num2(x.count, 1)))) }
+          })
+        if (!list.length) {
+          S.planErr = 'AI 这次没给出可用的任务（结构不完整或内容为空）。可以换个说法再试。'
+          render(root, ctx, S); return
+        }
+        var rec = { at: Date.now(), goal: g, tasks: list, why: String(o.why || '') }
+        planSave(ctx, rec)
+        S.plan = rec
+        S.planGoal = g
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.planBusy = false
+        S.planErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 80)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.planBusy = false
+      S.planErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 80)
+      render(root, ctx, S)
+    }
+  }
+  function num2(v, d) { var n = Number(v); return isFinite(n) ? n : d }
+
+  function viewPlan(ctx, S) {
+    var r = S.plan
+    var out = []
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<h4 style="margin:0">' + I('cpBrain', 'AI') + ' 目标拆任务</h4></div>')
+    out.push('<div class="' + NS + 'bar" style="margin-bottom:10px">'
+      + '<input class="' + NS + 'input" data-act="plan-goal" placeholder="一句话目标，如「三天内补完定积分应用」" value="'
+      + esc(S.planGoal || '') + '" style="flex:1;min-width:220px">'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-plan">' + (S.planBusy ? '拆解中…' : '拆成任务') + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</div>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '批量建任务/队列/撤销栈/历史/模板全部本地可用。'
+        + '这里解决的是"我该拆成哪几条"—— 写任务是最难的一步。</div></div>')
+    }
+    if (S.planErr) out.push('<div class="' + NS + 'note warn"><div><b>没能拆解</b>' + esc(S.planErr) + '</div></div>')
+    if (r) {
+      out.push('<div class="' + NS + 'note good"><div><b>目标：' + esc(r.goal) + '</b>' + esc(r.why || '') + '</div></div>')
+      out.push('<table class="' + NS + 'table"><thead><tr><th>任务</th><th>科目</th><th>数量</th></tr></thead><tbody>'
+        + r.tasks.map(function (t) {
+          return '<tr><td>' + esc(t.text) + '</td><td>' + esc(subjectName(t.subject))
+            + '</td><td>' + t.count + '</td></tr>'
+        }).join('') + '</tbody></table>')
+      out.push('<div class="' + NS + 'acts">'
+        + '<button class="' + NS + 'btn pri" data-act="apply-plan">把第一条填进表单</button>'
+        + '<button class="' + NS + 'btn" data-act="export-plan">导出这批任务</button>'
+        + '</div>')
+      out.push('<p class="' + NS + 'map" style="font-size:11px;margin-top:10px">'
+        + 'AI 只填草稿，不会直接写进任务表 —— 你必须先看清内容再点「执行」。'
+        + '这是刻意设计：批量写错任务比不写更糟。</p>')
+    } else if (aiReady(ctx) && !S.planBusy) {
+      out.push('<div class="' + NS + 'empty">写一句笼统目标，AI 会拆成当天能做完的 3-5 条具体任务。</div>')
+    }
+    out.push('</section>')
+    return out.join('')
+  }
+
+  var K_PLAN = 'afPlan'
+
   var VIEWS = [
     { k: 'create', t: '批量建任务', f: viewCreate },
     { k: 'queue', t: '任务队列', f: viewQueue },
     { k: 'undo', t: '撤销栈', f: viewUndo },
     { k: 'history', t: '历史记录', f: viewHistory },
     { k: 'templates', t: '模板', f: viewTemplates },
+    { k: 'plan', t: 'AI 拆任务', f: viewPlan },
     { k: 'config', t: '设置', f: viewConfig }
   ]
 
@@ -1060,7 +1172,8 @@
       templates: [],
       stats: null,
       tmap: {},
-      queue: []
+      queue: [],
+      plan: planGet(ctx), planBusy: false, planErr: '', planGoal: ''
     }
     refresh(ctx, S)
     var v = keepGet(ctx, K_LAST_VIEW, 'create')
@@ -1132,6 +1245,40 @@
 
     if (act === 'tab') {
       setView(ctx, S, root, v)
+      return
+    }
+
+    if (act === 'ai-plan') {
+      var gEl = root.querySelector('[data-act="plan-goal"]')
+      askPlan(ctx, root, S, gEl ? gEl.value : S.planGoal)
+      return
+    }
+
+    if (act === 'apply-plan') {
+      /* 只填草稿，不执行 —— 用户必须自己点「执行」 */
+      if (!S.plan || !S.plan.tasks.length) return
+      var t0 = S.plan.tasks[0]
+      try {
+        saveDraft(ctx, { subject: t0.subject, text: t0.text, count: t0.count })
+      } catch (e) { }
+      S.draft = draft(ctx)
+      S.planApplied = true
+      toast(ctx, '已把「' + t0.text + '」填进表单，检查后再点执行', 'success')
+      setView(ctx, S, root, 'create')
+      return
+    }
+
+    if (act === 'export-plan') {
+      if (!S.plan) return
+      try {
+        var lines = ['# AI 拆解的任务 · ' + S.plan.goal, '']
+        S.plan.tasks.forEach(function (t, i) {
+          lines.push((i + 1) + '. [' + subjectName(t.subject) + ' × ' + t.count + '] ' + t.text)
+        })
+        if (S.plan.why) { lines.push(''); lines.push('拆解理由：' + S.plan.why) }
+        ctx.api.download('AI拆解任务_' + dkey() + '.md', lines.join('\n'), 'text/markdown;charset=utf-8')
+        toast(ctx, '已导出 ' + S.plan.tasks.length + ' 条任务', 'success')
+      } catch (e) { toast(ctx, '导出失败：' + ((e && e.message) || e), 'danger') }
       return
     }
 

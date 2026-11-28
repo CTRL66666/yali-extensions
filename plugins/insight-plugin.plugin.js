@@ -18,12 +18,13 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '2.0.0'
+  var VERSION = '2.1.0'
   var PID = 'insight-plugin'
   var NS = 'ip-'
   var K_HISTORY = 'ipHistory'       // 历史快照（每天一条）
   var K_CFG = 'ipConfig'            // 用户配置
   var K_LAST_VIEW = 'ipLastView'    // 记住上次看的视图
+  var K_REVIEW = 'ipReview'         // AI 周报（缓存，带数据指纹）
   var MAX_HISTORY = 180             // 半年，超出丢最老的
   var MAX_TODO = 60                 // 待办明细上限
   var DAY = 86400000
@@ -518,6 +519,156 @@
     return out.join('')
   }
 
+  /* ══════════════ 3.5 AI 周报（2026-11-28 新增） ══════════════
+   *
+   * 为什么必须有：这个插件前九个视图都是"我算给你看" —— KPI、柱状图、判断文案，
+   * 全是我自己写的规则。用户看完只知道数字，不知道**该拿这些数字干什么**。
+   * 而站内 PDF 精读插件早就证明 ctx.ai.json 能用（同一套 ctx 契约）。
+   * 这里让 AI 读**本插件自己积累的快照**，产出一份能照着做的周报。
+   *
+   * 纪律：
+   *   · 输入只发聚合快照（不含题干/笔记原文），减少隐私面与 token；
+   *   · 缓存带**数据指纹**（快照条数 + 最后一条的 day）—— 数据没变就不重复花钱；
+   *   · AI 不可用时不显示按钮，而不是点了没反应；
+   *   · 输出结构固定四段，缺段就说缺，不补空话。 */
+
+  function reviewKey(hist) {
+    var last = hist.length ? hist[hist.length - 1] : null
+    return (last ? last.day : 'none') + '|' + hist.length
+  }
+
+  function reviewGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_REVIEW) : null } catch (e) { }
+    if (!got || typeof got !== 'object' || !got.at) return null
+    return got
+  }
+  function reviewSave(ctx, obj) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_REVIEW, obj) } catch (e) { }
+    return obj
+  }
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+
+  function buildReviewInput(S) {
+    var hist = S.hist.slice(-14)
+    var d = S.snap
+    var lines = []
+    lines.push('近 ' + hist.length + ' 天逐日快照（日期|时长h|任务完成/总数|错题|待回顾）：')
+    hist.forEach(function (r) {
+      lines.push(r.day + '|' + (Math.round(num(r.hours) * 10) / 10) + '|' + num(r.done) + '/' + num(r.tasks)
+        + '|' + num(r.mistakes) + '|' + num(r.due))
+    })
+    lines.push('')
+    lines.push('当前：距考研 ' + d.left + ' 天，连续打卡 ' + d.streak + ' 天，'
+      + '任务完成 ' + d.done + '/' + d.tasks + '（' + d.rate + '%），错题待回顾 ' + d.due
+      + ' 道，拍题待复习约 ' + d.photoDue + ' 道，词汇 ' + d.vocab + '。')
+    return lines.join('\n')
+  }
+
+  function askReview(ctx, root, S) {
+    if (!aiReady(ctx)) {
+      S.reviewErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'
+      render(root, ctx, S); return
+    }
+    if (S.reviewBusy) return
+    S.reviewBusy = true
+    S.reviewErr = ''
+    render(root, ctx, S)
+    var sys = '你是考研学情分析师。用户会给你一份逐日学习快照（日期|时长|任务|错题|待回顾）。'
+      + '你的任务不是复述数字，而是**指出趋势与原因假设**，并给能立刻执行的动作。'
+      + '只输出 JSON，不要 markdown：'
+      + '{"verdict":"一句话结论（≤40字，必须引用至少一个具体数字）",'
+      + '"trend":"这段时间的真实变化（2-3句，说明升/降/平，并指出是哪几天造成的）",'
+      + '"causes":["可能的原因假设，2-3条，每条要能被数据支持或明确标注为猜测"],'
+      + '"actions":["接下来 3 天可以马上做的具体动作，2-4 条，每条都要可执行"]}'
+      + '严格纪律：数据不足以支撑的判断就说"数据不足"，**不要编造趋势**；'
+      + '不要写"加油""坚持"这类空话；actions 不许出现"多复习"这种无法执行的表述。'
+    var usr = buildReviewInput(S) + '\n\n请基于以上快照给出这份周报。'
+    try {
+      ctx.ai.json(sys, usr, { ctx: 'plugin.ai' }).then(function (r) {
+        S.reviewBusy = false
+        var o = (r && typeof r === 'object') ? r : {}
+        if (!o.verdict && !o.trend) {
+          S.reviewErr = 'AI 这次没给出可用结果（结构不完整）。可以再点一次，或先看下面的数据自己判断。'
+          render(root, ctx, S); return
+        }
+        var rec = {
+          at: Date.now(),
+          key: reviewKey(S.hist),
+          verdict: String(o.verdict || ''),
+          trend: String(o.trend || ''),
+          causes: Array.isArray(o.causes) ? o.causes.map(String).slice(0, 4) : [],
+          actions: Array.isArray(o.actions) ? o.actions.map(String).slice(0, 4) : [],
+        }
+        reviewSave(ctx, rec)
+        S.review = rec
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.reviewBusy = false
+        S.reviewErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 80)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.reviewBusy = false
+      S.reviewErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 80)
+      render(root, ctx, S)
+    }
+  }
+
+  /** AI 周报视图 —— 不是又一个"我算给你看"，是"你该怎么办" */
+  function viewReview(ctx, S) {
+    var out = []
+    var r = S.review
+    var stale = r && r.key !== reviewKey(S.hist)
+    out.push('<section class="' + NS + 'card"><div class="' + NS + 'card-hd">'
+      + '<h4>' + I('cpBrain', 'AI') + ' 周报（AI 读你的快照写）</h4>'
+      + '<span class="' + NS + 'acts" style="margin:0">'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-review">' + (S.reviewBusy ? '分析中…' : (r ? '重新分析' : '生成周报')) + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</span></div>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '其他视图（总览/趋势/待办）全部本地计算，不需要 AI 也能用。'
+        + '周报是把那些数字交给模型读一遍，产出"为什么 + 怎么办"。'
+        + '去「设置 → AI 接口」配置后回来即可。</div></div>')
+    }
+    if (S.reviewErr) {
+      out.push('<div class="' + NS + 'note warn"><div><b>没能生成</b>' + esc(S.reviewErr) + '</div></div>')
+    }
+    if (r) {
+      if (stale) {
+        out.push('<div class="' + NS + 'note info"><div><b>这份周报是旧数据的</b>'
+          + '快照变了之后建议重新生成 —— 拿旧结论指导新一周是最容易出错的地方。</div></div>')
+      }
+      out.push('<div style="margin-top:4px">'
+        + '<div class="' + NS + 'note good" style="border-left-width:4px"><div><b>' + esc(r.verdict || '（无结论）')
+        + '</b>' + esc(r.trend || '') + '</div></div>'
+        + (r.causes.length ? '<h4 style="margin:12px 0 6px;font-size:12.5px">可能的原因</h4>'
+          + r.causes.map(function (x, i) {
+            return '<div class="' + NS + 'row"><span>' + (i + 1) + '. ' + esc(x) + '</span></div>'
+          }).join('') : '')
+        + (r.actions.length ? '<h4 style="margin:12px 0 6px;font-size:12.5px">接下来可以做的</h4>'
+          + r.actions.map(function (x, i) {
+            return '<div class="' + NS + 'row"><span>' + (i + 1) + '. ' + esc(x) + '</span></div>'
+          }).join('') : '')
+        + '<p class="muted-sm" style="font-size:11px;margin-top:10px">生成于 '
+        + esc(new Date(r.at).toLocaleString()) + ' · 基于 ' + esc(r.key.split('|')[1]) + ' 条快照</p>'
+        + '</div>')
+    } else if (aiReady(ctx) && !S.reviewBusy) {
+      out.push('<div class="' + NS + 'empty">还没有周报。点右上角「生成周报」，'
+        + 'AI 会读最近 14 天的快照，指出趋势、猜原因、给能立刻做的动作。</div>')
+    }
+    out.push('</section>')
+    out.push('<section class="' + NS + 'card"><h4>送进 AI 的是什么</h4>'
+      + '<p class="' + NS + 'map" style="margin:0;font-size:11.5px;line-height:1.8">'
+      + '只发**聚合快照**：日期、时长、任务完成数、错题数、待回顾数，以及当前 KPI。'
+      + '不发题干、不发笔记、不发任何文本内容。周报存在本机（最多一份，覆盖写）。</p></section>')
+    return out.join('')
+  }
+
   /** 数据体检：找出会让"洞察"失真的脏数据。这是镜子，不是修数据的地方 ——
    * 修数据要回原页（专注页/错题页），插件只报告，避免第三份写入口径。 */
   function viewAudit(ctx, S) {
@@ -611,6 +762,7 @@
 
   var VIEWS = [
     { k: 'overview', t: '总览', f: viewOverview },
+    { k: 'review', t: 'AI 周报', f: viewReview },
     { k: 'trend', t: '趋势', f: viewTrend },
     { k: 'todos', t: '待办', f: viewTodos },
     { k: 'history', t: '历史', f: viewHistory },
@@ -634,6 +786,7 @@
       series7: seriesOf(hist, 7, 'hours'),
       insights: insightsOf(snapNow, hist, ctx),
       todos: todosOf(snapNow),
+      review: reviewGet(ctx), reviewBusy: false, reviewErr: '',
       view: VIEWS.some(function (x) { return x.k === v }) ? v : 'overview',
     }
   }
@@ -721,6 +874,7 @@
       render(root, ctx, S)
       return
     }
+    if (act === 'ai-review') { askReview(ctx, root, S); return }
     if (act === 'copy') {
       try {
         if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {

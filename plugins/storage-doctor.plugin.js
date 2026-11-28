@@ -12,7 +12,7 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '3.0.0'
+  var VERSION = '3.1.0'
   var PID = 'storage-doctor'
   var NS = 'sd-'
   var K_HISTORY = 'sdHistory'     // 每日快照（不记敏感内容，只记条数/体积）

@@ -24,11 +24,12 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '2.0.0'
+  var VERSION = '2.1.0'
   var PID = 'daily-mistake-drill'
   var NS = 'dm-'
 
   var K_HISTORY = 'dmHistory'       // 自评事件流（每次记住/没记住一条）
+  var K_DIAG = 'dmDiag'   // AI 遗忘诊断（缓存，带数据指纹）
   var K_DAILY = 'dmDaily'           // 每日待唤醒数量快照（每天一条）
   var K_CFG = 'dmConfig'            // 插件内部配置
   var K_LAST_VIEW = 'dmLastView'    // 记住上次视图
@@ -455,7 +456,8 @@
       root: null, cfg: cfgGet(ctx), view: VIEWS.some(function (x) { return x.k === v }) ? v : 'today',
       viewFilter: filterOf(ctx), subject: subjectOf(ctx), sort: 'oldest',
       cardIndex: 0, flipToday: false, flipCard: false, openIds: {},
-      hist: [], daily: [], all: [], dueList: [], shown: [], subjects: [], fails: {}, insights: [], st7: null, weak: []
+      hist: [], daily: [], all: [], dueList: [], shown: [], subjects: [], fails: {}, insights: [], st7: null, weak: [],
+      diag: diagGet(ctx), diagBusy: false, diagErr: ''
     }
     return refresh(S, ctx)
   }
@@ -853,7 +855,121 @@
     return out.join('')
   }
 
+  /* ══════════════ AI 遗忘诊断（2026-11-28 新增） ══════════════
+   *
+   * 这个插件积累了"哪道题、第几次、记住没记住"的完整自评历史，但之前只用它排序队列。
+   * 真正值钱的问题是：**我为什么记不住这几道** —— 是概念没立住、还是方法没连起来。
+   * 让 AI 读记忆强度序列（不发题面全文），给出归因与对策。
+   */
+
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+  function diagGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_DIAG) : null } catch (e) { }
+    return (got && typeof got === 'object' && got.at) ? got : null
+  }
+  function diagSave(ctx, o) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_DIAG, o) } catch (e) { }
+    return o
+  }
+  function diagKey(hist) {
+    var n = (hist || []).length
+    var last = n ? hist[n - 1] : null
+    return s0(last && last.at) + '|' + n
+  }
+  function s0(v) { return String(v == null ? '' : v).slice(0, 13) }
+
+  function askDiag(ctx, root, S) {
+    if (!aiReady(ctx)) { S.diagErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'; render(root, ctx, S); return }
+    if (S.diagBusy) return
+    S.diagBusy = true; S.diagErr = ''
+    render(root, ctx, S)
+    var rows = []
+    ;(S.hist || []).slice(0, 40).forEach(function (e) {
+      rows.push((e.day || '') + '|' + s0(e.mid) + '|' + (e.ok ? '记住了' : '没记住'))
+    })
+    var sys = '你是记忆诊断师。用户给你一份错题自评流水（日期|题目标识|结果）。'
+      + '你要判断**遗忘的形态**，而不是复述。只输出 JSON，不要 markdown：'
+      + '{"pattern":"遗忘形态判断（≤30字，如「同一题三次都没记住，是方法没连起来」）",'
+      + '"evidence":"引用具体条目支撑判断（1-2句，必须含次数或日期）",'
+      + '"rootcause":"最可能的根因（1-2句：概念/方法/审题/计算，挑最像的那个）",'
+      + '"fix":["怎么改，2-3条，要可执行"]}'
+      + '严格纪律：样本少于此就明说"样本不足"；不许编造流水里没有的题目；'
+      + 'fix 不许写"多复习""加强记忆"这类废话。'
+    var usr = '错题自评流水（共 ' + rows.length + ' 条，最近在前）：\n' + rows.join('\n')
+      + '\n\n请判断遗忘形态并给对策。'
+    try {
+      ctx.ai.json(sys, usr, { ctx: 'plugin.ai' }).then(function (r) {
+        S.diagBusy = false
+        var o = (r && typeof r === 'object') ? r : {}
+        if (!o.pattern && !o.evidence) {
+          S.diagErr = 'AI 这次没给出可用结果（结构不完整）。可以再点一次。'
+          render(root, ctx, S); return
+        }
+        var rec = { at: Date.now(), key: diagKey(S.hist),
+          pattern: String(o.pattern || ''), evidence: String(o.evidence || ''),
+          rootcause: String(o.rootcause || ''),
+          fix: Array.isArray(o.fix) ? o.fix.map(String).slice(0, 4) : [] }
+        diagSave(ctx, rec)
+        S.diag = rec
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.diagBusy = false
+        S.diagErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 80)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.diagBusy = false
+      S.diagErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 80)
+      render(root, ctx, S)
+    }
+  }
+
+  function viewDiag(ctx, S) {
+    var r = S.diag
+    var stale = r && r.key !== diagKey(S.hist)
+    var out = []
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<h4 style="margin:0">' + I('cpBrain', 'AI') + ' 遗忘诊断</h4>'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-diag">' + (S.diagBusy ? '分析中…' : (r ? '重新诊断' : '诊断为什么记不住')) + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</div>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '唤醒队列、历史统计、导出等视图全部本地计算，不配 AI 也能用。'
+        + '这里是把你的自评流水交给模型，判断"是概念没立住还是方法没连起来"。</div></div>')
+    }
+    if (S.diagErr) out.push('<div class="' + NS + 'note warn"><div><b>没能诊断</b>' + esc(S.diagErr) + '</div></div>')
+    if (r) {
+      if (stale) out.push('<div class="' + NS + 'note info"><div><b>基于旧流水</b>又有新的自评了，建议重新诊断。</div></div>')
+      out.push('<div class="' + NS + 'note warn" style="border-left-width:4px"><div><b>'
+        + esc(r.pattern || '—') + '</b>' + esc(r.evidence || '') + '</div></div>')
+      if (r.rootcause) out.push('<div class="' + NS + 'note info"><div><b>最可能的根因</b>' + esc(r.rootcause) + '</div></div>')
+      if (r.fix.length) {
+        out.push('<h4 style="margin:12px 0 6px;font-size:12.5px">怎么改</h4>'
+          + r.fix.map(function (x, i) {
+            return '<div class="' + NS + 'row"><span>' + (i + 1) + '. ' + esc(x) + '</span></div>'
+          }).join(''))
+      }
+      out.push('<p class="muted-sm" style="font-size:11px;margin-top:10px">生成于 '
+        + esc(new Date(r.at).toLocaleString()) + '</p>')
+    } else if (aiReady(ctx) && !S.diagBusy) {
+      out.push('<div class="' + NS + 'empty">还没有诊断。点右上角，AI 会读最近 40 条自评记录，'
+        + '判断你反复记不住的那几道到底是什么问题。</div>')
+    }
+    out.push('</section>')
+    out.push('<section class="' + NS + 'card"><h4>送进 AI 的是什么</h4>'
+      + '<p class="' + NS + 'tip" style="margin:0;font-size:11.5px;line-height:1.8">'
+      + '只发**日期 + 题目标识 + 结果（记住/没记住）**。不发题干、不发答案、不发你的笔记。'
+      + '诊断结果存本机，最多一份。</p></section>')
+    return out.join('')
+  }
+
   var VIEWS = [
+    { k: 'diag', t: 'AI 遗忘诊断', f: viewDiag },
     { k: 'today', t: '今日唤醒', f: viewToday },
     { k: 'cards', t: '回忆卡', f: viewCards },
     { k: 'queue', t: '待唤醒队列', f: viewQueue },

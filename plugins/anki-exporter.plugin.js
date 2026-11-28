@@ -10,7 +10,7 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '2.0.0'
+  var VERSION = '2.1.0'
   var PID = 'anki-exporter'
   var NS = 'ak-'
   var K_HISTORY = 'akHistory'
@@ -18,6 +18,7 @@
   var K_LAST_VIEW = 'akView'
   var K_SRC = 'akSrc'
   var K_Q = 'akQ'
+  var K_ADVICE = 'akAdvice'   // AI 选卡建议（缓存）
   var MAX_HISTORY = 60
   var MAX_PREVIEW = 20
   var MAX_EXPORT = 5000
@@ -158,6 +159,131 @@
       bytes: text.length * 2, q: query(ctx) })
     toast(ctx, '已导出 ' + limited.length + ' 条：' + name, 'success')
     return { name: name, n: limited.length, bytes: text.length * 2 }
+  }
+
+  /* ══════════════ 2.5 AI 选卡建议（2026-11-28 新增） ══════════════
+   *
+   * 导出器之前的全部价值是"把数据倒成 CSV"。但真正的问题是**该导哪些**：
+   * 错题本几百条，全导进 Anki 只会把调度淹掉。让 AI 读条目标题与疑难点
+   * （不发答案、不发选项全文），挑出"最值得做成卡片"的一批 + 说清理由。
+   *
+   * 输出只给 id 列表与理由，**不直接改导出选择** —— 用户要能自己否决。
+   */
+
+  function adviceKey(pairs, src) { return src + '|' + pairs.length }
+
+  function adviceGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_ADVICE) : null } catch (e) { }
+    return (got && typeof got === 'object' && got.at) ? got : null
+  }
+  function adviceSave(ctx, o) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_ADVICE, o) } catch (e) { }
+    return o
+  }
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+
+  /** 只发**标题级**摘要：让 AI 判断"这条值不值得做成卡"，不给它看答案 */
+  function briefFor(pairs, src) {
+    return pairs.slice(0, 60).map(function (p, i) {
+      var head = src === 'vocab' ? String(p.front) : trunc(p.front, 60)
+      var hasBack = flat(p.back) ? 'Y' : 'N'
+      return i + '|' + head + '|背面' + hasBack
+    }).join('\n')
+  }
+
+  function askAdvice(ctx, root, S) {
+    if (!aiReady(ctx)) { S.advErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'; render(root, ctx, S); return }
+    if (!S.pairs.length) { S.advErr = '当前筛选下没有条目，先切数据源或清掉关键词。'; render(root, ctx, S); return }
+    if (S.advBusy) return
+    S.advBusy = true; S.advErr = ''
+    render(root, ctx, S)
+    var sys = '你是间隔复习教练。用户会把待导出的条目列表给你（序号|正面摘要|是否有背面）。'
+      + '你要判断**哪些最值得做成 Anki 卡**。只输出 JSON，不要 markdown：'
+      + '{"pick":[序号数组，最多20个，按值得程度降序],"why":"为什么挑这些（2-3句，说清筛选标准）",'
+      + '"skip":"建议跳过的类型（1-2句，例如「背面为空的」「题干过于笼统的」）",'
+      + '"tip":"一条针对这个用户的导入建议（≤40字）"}'
+      + '判断标准：背面为空的不挑（做不成卡）；正面是完整可独立作答的题优先；'
+      + '重复率高、概念稀疏的往后排。**不许编造列表里没有的条目**，序号必须真实存在。'
+    var usr = '数据源：' + (S.src === 'vocab' ? '单词本' : '错题本') + '，共 ' + S.pairs.length + ' 条（列出前 ' + Math.min(60, S.pairs.length) + ' 条）：\n'
+      + briefFor(S.pairs, S.src)
+    try {
+      ctx.ai.json(sys, usr, { ctx: 'plugin.ai' }).then(function (r) {
+        S.advBusy = false
+        var o = (r && typeof r === 'object') ? r : {}
+        var pick = Array.isArray(o.pick)
+          ? o.pick.map(function (x) { return Math.floor(num(x, -1)) })
+            .filter(function (n) { return n >= 0 && n < S.pairs.length })
+          : []
+        if (!pick.length && !o.why) {
+          S.advErr = 'AI 这次没给出可用建议（结构不完整）。可以再点一次。'
+          render(root, ctx, S); return
+        }
+        var rec = { at: Date.now(), key: adviceKey(S.pairs, S.src), pick: pick.slice(0, 20),
+          why: String(o.why || ''), skip: String(o.skip || ''), tip: String(o.tip || ''),
+          total: S.pairs.length }
+        adviceSave(ctx, rec)
+        S.adv = rec
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.advBusy = false
+        S.advErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 80)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.advBusy = false
+      S.advErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 80)
+      render(root, ctx, S)
+    }
+  }
+
+  function viewAdvice(ctx, S) {
+    var out = []
+    var r = S.adv
+    var stale = r && r.key !== adviceKey(S.pairs, S.src)
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<h4 style="margin:0">' + I('cpBrain', 'AI') + ' 该导哪些（AI 帮你挑）</h4>'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-advice">' + (S.advBusy ? '分析中…' : (r ? '重新挑' : '让 AI 挑')) + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</div>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '导出/预览/映射/历史/设置五个视图全部本地完成，不配 AI 也能导出。'
+        + '这里解决的是"几百条里先导哪几十条"。</div></div>')
+    }
+    if (S.advErr) out.push('<div class="' + NS + 'note warn"><div><b>没能分析</b>' + esc(S.advErr) + '</div></div>')
+    if (r) {
+      if (stale) out.push('<div class="' + NS + 'note info"><div><b>基于旧筛选</b>数据源或关键词变了，建议重新挑。</div></div>')
+      out.push('<div class="' + NS + 'note good" style="border-left-width:4px">'
+        + '<div><b>建议导出 ' + r.pick.length + ' / ' + r.total + ' 条</b>' + esc(r.why || '') + '</div></div>')
+      if (r.skip) out.push('<div class="' + NS + 'note warn"><div><b>建议跳过</b>' + esc(r.skip) + '</div></div>')
+      if (r.tip) out.push('<div class="' + NS + 'note info"><div><b>导入建议</b>' + esc(r.tip) + '</div></div>')
+      if (r.pick.length) {
+        out.push('<h4 style="margin:12px 0 6px;font-size:12.5px">挑中的条目</h4>')
+        out.push(r.pick.map(function (i) {
+          var p = S.pairs[i]
+          if (!p) return ''
+          return '<div class="' + NS + 'row"><span>#' + (i + 1) + ' ' + esc(trunc(p.front, 70)) + '</span></div>'
+        }).join(''))
+        out.push('<p class="' + NS + 'map" style="font-size:11px;margin-top:10px">'
+          + 'AI 只给建议，不动你的筛选。想只导这批，可以回「导出」用关键词缩小范围，'
+          + '或直接全部导出后在 Anki 里筛 —— 本插件不会替你隐藏条目。</p>')
+      }
+      out.push('<p class="' + NS + 'sub" style="font-size:11px;margin-top:8px">生成于 '
+        + esc(new Date(r.at).toLocaleString()) + '</p>')
+    } else if (aiReady(ctx) && !S.advBusy) {
+      out.push('<div class="' + NS + 'map">还没有建议。点右上角，AI 会读前 60 条的**标题级摘要**，'
+        + '挑出最值得做成卡片的一批。</div>')
+    }
+    out.push('</section>')
+    out.push('<section class="' + NS + 'card"><h4>送进 AI 的是什么</h4>'
+      + '<p class="' + NS + 'map" style="margin:0;font-size:11.5px;line-height:1.8">'
+      + '只发前 60 条的**正面摘要**（题目开头几个字）与"有没有背面"，'
+      + '不发答案、不发选项全文、不发完整题干。建议只存本机。</p></section>')
+    return out.join('')
   }
 
   /* ══════════════ 3. 样式 ══════════════ */
@@ -391,15 +517,33 @@
     return out.join('')
   }
 
+  /** 说明合并：quality / design / dict 三个纯阅读页收进一个「说明」，
+   * 避免 8 个 tab 里 3 个是"看一段话"。 */
+  function viewDocs(ctx, S) {
+    var sec = S.docSec || 'quality'
+    var SECS = [
+      { k: 'quality', t: '导出质量', f: viewQuality },
+      { k: 'design', t: '卡片设计', f: viewDesign },
+      { k: 'dict', t: '字段字典', f: viewDict },
+    ]
+    var cur = SECS.filter(function (x) { return x.k === sec })[0] || SECS[0]
+    var out = ['<div class="' + NS + 'subnav">'
+      + SECS.map(function (x) {
+        return '<button class="' + NS + 'subtab' + (x.k === cur.k ? ' on' : '') + '" data-act="doc" data-v="' + x.k + '">'
+          + esc(x.t) + '</button>'
+      }).join('') + '</div>']
+    try { out.push(cur.f(ctx, S)) } catch (e) { out.push('<div class="' + NS + 'map">渲染失败：' + esc((e && e.message) || e) + '</div>') }
+    return out.join('')
+  }
+
   var VIEWS = [
     { k: 'export', t: '导出', f: viewExport },
+    { k: 'advice', t: 'AI 选卡', f: viewAdvice },
     { k: 'preview', t: '预览', f: viewPreview },
     { k: 'mapping', t: '映射', f: viewMapping },
     { k: 'history', t: '历史', f: viewHistory },
     { k: 'config', t: '设置', f: viewConfig },
-    { k: 'quality', t: '质量', f: viewQuality },
-    { k: 'design', t: '卡片设计', f: viewDesign },
-    { k: 'dict', t: '字段字典', f: viewDict },
+    { k: 'docs', t: '说明', f: viewDocs },
   ]
 
   /* ══════════════ 5. Shell ══════════════ */
@@ -411,6 +555,7 @@
     return {
       cfg: cfg, src: source(ctx), q: query(ctx), pairs: pairs, lint: lint(pairs),
       hist: historyGet(ctx),
+      adv: adviceGet(ctx), advBusy: false, advErr: '',
       view: VIEWS.some(function (x) { return x.k === v }) ? v : 'export',
     }
   }
@@ -437,6 +582,8 @@
   }
 
   function doAct(ctx, S, root, act, value) {
+    if (act === 'doc') { S.docSec = value; render(root, ctx, S); return }
+    if (act === 'ai-advice') { askAdvice(ctx, root, S); return }
     if (act === 'tab' && VIEWS.some(function (x) { return x.k === value })) {
       S.view = value
       keepSet(ctx, K_LAST_VIEW, value)

@@ -19,12 +19,13 @@
 ;(function () {
   'use strict'
 
-  var VERSION = '1.2.0'
+  var VERSION = '1.3.0'
   var PID = 'socratic-mode'
   var NS = 'sq-'
   var DEF = '中等'
   var LEVELS = ['轻推', '中等', '死不松口']
   var K_HISTORY = 'sqHistory'
+  var K_TRIAL = 'pTrial'   // 试跑结果（最近一次）
   var K_CFG = 'sqCfg'
   var K_LAST_VIEW = 'sqLastView'
   var MAX_HISTORY = 150
@@ -775,8 +776,117 @@
     return out.join('')
   }
 
+  /* ══════════════ AI 人格试跑（2026-11-28 新增） ══════════════
+   *
+   * 人格包之前只有"说明 + 示例"。但用户真正想知道的是：**打开它之后，我的教练
+   * 会变成什么语气讲题？** 示例是写死的，试跑是真的。
+   *
+   * 做法：直接调本插件自己的 api.promptAugment[i].build() 拿**最终注入提示词**
+   * （不是另抄一份），再配一段用户问题交给 AI，把回答原样显示。
+   * 这样试跑与真实上线走的是同一段文本 —— 抄一份就必然会漂移。
+   *
+   * 纪律：不发用户真实数据（只发用户自己写的这段测试问题）；
+   * 结果只存本机最近一次；AI 不可用时不显示按钮。
+   */
+
+  function aiReady(ctx) {
+    try { return !!(ctx && ctx.ai && typeof ctx.ai.has === 'function' && ctx.ai.has()) } catch (e) { return false }
+  }
+  function trialGet(ctx) {
+    var got = null
+    try { got = ctx && typeof ctx.data === 'function' ? ctx.data(K_TRIAL) : null } catch (e) { }
+    return (got && typeof got === 'object' && got.at) ? got : null
+  }
+  function trialSave(ctx, o) {
+    try { if (ctx && typeof ctx.data === 'function') ctx.data(K_TRIAL, o) } catch (e) { }
+    return o
+  }
+
+  /** 取真实注入提示词：走 api 上的 promptAugment（单一事实源），不另抄 */
+  function personaPrompt(ctx, scopeKey) {
+    try {
+      /* api 声明在文件末尾：这里用 typeof 守卫而不是直接引用，
+       * 否则会踩 let/var 的暂时性死区（虽然 var 不报错，但也拿不到值）。 */
+      var A = (typeof api !== 'undefined' && api) ? api : null
+      var list = (A && A.promptAugment) || []
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].ctx === scopeKey && typeof list[i].build === 'function') {
+          return String(list[i].build() || '')
+        }
+      }
+    } catch (e) { }
+    return ''
+  }
+
+  function askTrial(ctx, root, S) {
+    if (!aiReady(ctx)) { S.trialErr = '还没配置 AI：去「设置 → AI 接口」填好后重试。'; render(root, ctx, S); return }
+    var q = String(S.trialQ || '').trim()
+    if (!q) { S.trialErr = '先写一句你想问教练的话。'; render(root, ctx, S); return }
+    if (S.trialBusy) return
+    var sys = personaPrompt(ctx, 'copilot.chat')
+    if (!sys) { S.trialErr = '没取到人格提示词（promptAugment 里没有 copilot.chat 这一条）。'; render(root, ctx, S); return }
+    S.trialBusy = true; S.trialErr = ''
+    render(root, ctx, S)
+    try {
+      var ret = null
+      if (ctx.ai && typeof ctx.ai.text === 'function') ret = ctx.ai.text(sys, q, { ctx: 'plugin.ai' })
+      else if (ctx.ai && typeof ctx.ai.json === 'function') ret = ctx.ai.json(sys + '\n\n（请直接用文字回答，不要 JSON）', q, { ctx: 'plugin.ai' })
+      else { S.trialBusy = false; S.trialErr = '当前 ctx.ai 没有可用的文本接口。'; render(root, ctx, S); return }
+      Promise.resolve(ret).then(function (r) {
+        S.trialBusy = false
+        var out = typeof r === 'string' ? r : (r && (r.text || r.content)) ? String(r.text || r.content) : ''
+        if (!out || !out.trim()) {
+          S.trialErr = 'AI 返回了空内容。可以再试一次，或换一句更具体的问法。'
+          render(root, ctx, S); return
+        }
+        S.trial = trialSave(ctx, { at: Date.now(), q: q, out: out.slice(0, 4000), scope: 'copilot.chat' })
+        render(root, ctx, S)
+      }).catch(function (e) {
+        S.trialBusy = false
+        S.trialErr = 'AI 请求失败：' + String((e && e.message) || e).slice(0, 90)
+        render(root, ctx, S)
+      })
+    } catch (e) {
+      S.trialBusy = false
+      S.trialErr = 'AI 调用异常：' + String((e && e.message) || e).slice(0, 90)
+      render(root, ctx, S)
+    }
+  }
+
+  function viewTrial(ctx, S) {
+    var r = S.trial
+    var out = []
+    out.push('<section class="' + NS + 'card"><h4>' + I('cpChat', '试') + ' 人格试跑（真调一次教练）</h4>'
+      + '<p class="' + NS + 'tip">下面这段话会带上**当前生效的人格提示词**，交给 AI 回答一次。'
+      + '看到的就是打开这个插件后教练的真实语气。</p>')
+    if (!aiReady(ctx)) {
+      out.push('<div class="' + NS + 'note info"><div><b>这个视图需要 AI</b>'
+        + '方法论、示例对话、作用域说明全部本地可读。试跑要把提示词真的跑一遍，所以需要 AI。</div></div>')
+    }
+    out.push('<div style="display:flex;gap:7px;margin:10px 0">'
+      + '<input class="' + NS + 'inp" data-act="trial-q" placeholder="想问教练的话，如「这道极限题我第一步就卡住了」" value="'
+      + esc(S.trialQ || '') + '" style="flex:1;min-width:220px">'
+      + (aiReady(ctx)
+        ? '<button class="' + NS + 'btn pri" data-act="ai-trial">' + (S.trialBusy ? '生成中…' : '试一下') + '</button>'
+        : '<button class="' + NS + 'btn" disabled title="未配置 AI">需先配置 AI</button>')
+      + '</div>')
+    if (S.trialErr) out.push('<div class="' + NS + 'note warn"><div><b>没能试跑</b>' + esc(S.trialErr) + '</div></div>')
+    if (r) {
+      out.push('<div class="' + NS + 'note info"><div><b>我问：</b>' + esc(r.q) + '</div></div>')
+      out.push('<div class="' + NS + 'card" style="background:var(--bg-muted,var(--glass-bg));margin-top:8px">'
+        + '<div style="white-space:pre-wrap;font-size:12.5px;line-height:1.85">' + esc(r.out) + '</div></div>')
+      out.push('<p class="' + NS + 'tip" style="margin-top:8px;font-size:11px">生成于 '
+        + esc(new Date(r.at).toLocaleString()) + ' · 用的是本插件真实的 promptAugment 文本</p>')
+    } else if (aiReady(ctx) && !S.trialBusy) {
+      out.push('<div class="' + NS + 'empty">还没试过。写一句你平时会问教练的话，点「试一下」。</div>')
+    }
+    out.push('</section>')
+    return out.join('')
+  }
+
   var VIEWS = [
     { k: 'overview', t: '人格概览', f: viewOverview },
+    { k: 'trial', t: '人格试跑', f: viewTrial },
     { k: 'method', t: '方法论', f: viewMethod },
     { k: 'examples', t: '示例对话', f: viewExamples },
     { k: 'scopes', t: '作用域与开关', f: viewScopes },
@@ -795,6 +905,7 @@
     return {
       cfg: cfg, hist: hist, lv: level(ctx),
       cat: CATS.indexOf(cfg.defaultCat) >= 0 ? cfg.defaultCat : '全部',
+      trial: trialGet(ctx), trialBusy: false, trialErr: '', trialQ: '',
       view: VIEWS.some(function (x) { return x.k === v }) ? v : 'overview',
       insights: insightsOf(hist, ctx),
     }
@@ -828,6 +939,14 @@
     return lines.join('\n')
   }
   function doAct(ctx, S, root, act, value, fb) {
+    if (act === 'ai-trial') {
+      /* 从 DOM 现读输入框：用户可能是"输入后直接点按钮"，不触发 change/input 事件。
+       * 踩过：只在 change 里同步 S.trialQ，结果点按钮时读到空值，界面说"先写一句"。 */
+      var qEl = root.querySelector('[data-act="trial-q"]')
+      if (qEl) S.trialQ = String(qEl.value || '')
+      askTrial(ctx, root, S)
+      return
+    }
     if (act === 'tab' && VIEWS.some(function (x) { return x.k === value })) {
       S.view = value
       try { if (ctx && ctx.keep && typeof ctx.keep.set === 'function') ctx.keep.set(K_LAST_VIEW, value) } catch (e) { }
