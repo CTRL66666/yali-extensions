@@ -85,87 +85,219 @@
     return d
   }
 
-  /* ══════════════ 2. 数据层：只读扫描，不另算占用 ══════════════ */
+  /* ══════════════ 2. 数据层：**全部来自 core/datamanage** ══════════════
+   *
+   * 【2026-11-28 重写原因 · 这是本插件最严重的一次返工】
+   * v3.0.0 号称"与设置页同源"，实际只是把统一面板塞进一个 div，其余数字全是我自己
+   * 数数组长度、自己估体积 —— 那正是这个插件存在的理由要避免的事（两份事实）。
+   * 更糟的是市场文案承诺了「墓碑统计 / IDB 各库各表 / 清 AI 缓存 / 清临时键 / 清墓碑 /
+   * 清 IDB 表」，而引擎 DataManage 这些**全都有**，我却一个都没接。
+   *
+   * 现在：一个 report（scanStorage()）喂所有视图；所有清理都调 engine 的 purge*，
+   * 本插件不再有任何自己的"统计算法"。拿不到 engine 时明确降级，而不是偷偷手算。
+   */
 
-  var COLLECTIONS = [
-    { k: 'mistakePhotos', t: '拍题照片', note: 'base64 常驻 localStorage/IndexedDB，体积最大' },
-    { k: 'mistakes', t: '错题', note: '结构化条目，含选项与解析' },
-    { k: 'vocab', t: '单词', note: '词卡与例句' },
-    { k: 'tasks', t: '任务', note: '排程与完成标记' },
-    { k: 'essays', t: '作文', note: '批改记录与历史版本' },
-    { k: 'plugins', t: '插件', note: '已安装插件的元数据与数据' },
-    { k: 'mental', t: '心情', note: '每日心情记录' },
-    { k: 'studyHours', t: '学习时长', note: '按日键值' },
-    { k: 'noticeLog', t: '通知', note: '通知中心历史' },
-  ]
-
-  function sizeOf(v) {
+  function engine() {
     try {
-      var s = typeof v === 'string' ? v : JSON.stringify(v)
-      return s ? s.length * 2 : 0   /* JS 字符串按 UTF-16 粗估，不做精确字节承诺 */
-    } catch (e) { return 0 }
+      if (typeof window !== 'undefined' && window.DataManage) return window.DataManage
+    } catch (e) { }
+    return null
+  }
+  function hasEngine() { return !!engine() }
+
+  /** 引擎报告的缓存：scanStorage 是异步且会扫 IDB，别每次渲染都扫一遍 */
+  var REP_CACHE = { at: 0, rep: null, busy: false }
+
+  function cachedReport() { return REP_CACHE.rep }
+  function reportAge() {
+    if (!REP_CACHE.at) return ''
+    var sec = Math.max(0, Math.round((Date.now() - REP_CACHE.at) / 1000))
+    if (sec < 60) return sec + ' 秒前'
+    if (sec < 3600) return Math.round(sec / 60) + ' 分钟前'
+    return Math.round(sec / 3600) + ' 小时前'
   }
 
+  /** 扫描完成后必须把 S 从缓存**重新回填** ——
+   * 踩过：只更 REP_CACHE 不回填 S，render 读到的仍是 mount 时的 null，于是 KPI 全是「—」，
+   * 而 IDB/墓碑视图（直接调 idbOf/tombOf 读缓存）却是对的。同一个页面两种结果，最难查。 */
+  function syncState(S, ctx) {
+    S.rep = cachedReport()
+    S.c = counts(ctx)
+    S.detail = detailOf()
+    S.ls = lsScan()
+    S.hist = historyGet(ctx)
+    S.advice = advise(S.c, S.cfg, S.rep)
+    return S
+  }
+
+  async function refreshReport(root, ctx, S) {
+    var E = engine()
+    if (!E || typeof E.scanStorage !== 'function') {
+      S.repError = '统一数据引擎 core/datamanage 还没加载'
+      render(root, ctx, S)
+      return
+    }
+    if (REP_CACHE.busy) return
+    REP_CACHE.busy = true
+    try {
+      var rep = await E.scanStorage()
+      REP_CACHE.rep = rep
+      REP_CACHE.at = Date.now()
+      S.repError = ''
+      /* 快照跟着真值走（体积取配额 usage，不是手估） */
+      if (S.cfg.autoRecord) recordToday(ctx, false, rep)
+    } catch (e) {
+      S.repError = '扫描失败：' + ((e && e.message) || e)
+    } finally {
+      REP_CACHE.busy = false
+      syncState(S, ctx)
+      render(root, ctx, S)
+    }
+  }
+
+  var COL_LABEL = {}
+  function labelOf(key) {
+    if (!COL_LABEL[key]) {
+      var E = engine()
+      var list = (E && E.COLLECTIONS) || []
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].key === key) { COL_LABEL[key] = list[i].label; break }
+      }
+      if (!COL_LABEL[key]) COL_LABEL[key] = key
+    }
+    return COL_LABEL[key]
+  }
+
+  /** 兼容旧查询的计数口径：优先用引擎报告，拿不到才退回 Store 现读 */
   function counts(ctx) {
+    var rep = cachedReport()
+    if (rep && Array.isArray(rep.colls)) {
+      var out = { mistakes: 0, words: 0, tasks: 0, essays: 0, photos: 0, plugins: 0,
+        mental: 0, hours: 0, notices: 0, total: 0 }
+      var map = { mistakes: 'mistakes', vocab: 'words', tasks: 'tasks', essays: 'essays',
+        mistakePhotos: 'photos', plugins: 'plugins', mental: 'mental', studyHours: 'hours', noticeLog: 'notices' }
+      rep.colls.forEach(function (r) {
+        var k = map[r.key]
+        if (k && num(r.count) > 0) out[k] = num(r.count)
+      })
+      out.total = rep.colls.reduce(function (a, r) { return a + num(r.count) }, 0)
+      return out
+    }
     var s = {}
     try { s = (ctx && ctx.Store && typeof ctx.Store.get === 'function') ? (ctx.Store.get() || {}) : {} } catch (e) { }
     var arr = function (k) {
       var v = s[k]
       return Array.isArray(v) ? v.length : (v && typeof v === 'object' ? Object.keys(v).length : 0)
     }
-    var c = {
-      mistakes: arr('mistakes'), words: arr('vocab'), tasks: arr('tasks'),
+    out = { mistakes: arr('mistakes'), words: arr('vocab'), tasks: arr('tasks'),
       essays: arr('essays'), photos: arr('mistakePhotos'), plugins: arr('plugins'),
-      mental: arr('mental'), hours: arr('studyHours'), notices: arr('noticeLog'),
-    }
-    c.total = c.mistakes + c.words + c.tasks + c.essays + c.photos + c.plugins + c.mental + c.hours + c.notices
-    return c
+      mental: arr('mental'), hours: arr('studyHours'), notices: arr('noticeLog') }
+    out.total = out.mistakes + out.words + out.tasks + out.essays + out.photos
+      + out.plugins + out.mental + out.hours + out.notices
+    return out
   }
 
-  /** 集合明细：条数 + 估算体积。体积只用于**排序找大头**，不当作精确占用。 */
-  function detailOf(ctx) {
-    var s = {}
-    try { s = (ctx && ctx.Store && typeof ctx.Store.get === 'function') ? (ctx.Store.get() || {}) : {} } catch (e) { }
-    return COLLECTIONS.map(function (x) {
-      var v = s[x.k]
-      var n = Array.isArray(v) ? v.length : (v && typeof v === 'object' ? Object.keys(v).length : 0)
-      return { k: x.k, t: x.t, note: x.note, n: n, bytes: sizeOf(v) }
-    }).sort(function (a, b) { return b.bytes - a.bytes })
+  /** 集合明细：引擎的 colls（含 bytes 与落点），按体积降序 */
+  function detailOf() {
+    var rep = cachedReport()
+    if (!rep || !Array.isArray(rep.colls)) return []
+    return rep.colls.slice()
+      .filter(function (r) { return num(r.count) > 0 || num(r.bytes) > 0 })
+      .map(function (r) {
+        return { k: r.key, t: labelOf(r.key), n: num(r.count), bytes: num(r.bytes) }
+      })
+      .sort(function (a, b) { return b.bytes - a.bytes })
   }
 
+  /** localStorage 键明细：引擎 scanLocalKeysSync（带 kind / label / clearable） */
   function lsScan() {
-    var out = []
-    try {
-      if (typeof localStorage === 'undefined') return out
-      for (var i = 0; i < localStorage.length; i++) {
-        var k = localStorage.key(i)
-        if (!k) continue
-        var raw = ''
-        try { raw = localStorage.getItem(k) || '' } catch (e) { raw = '' }
-        out.push({ k: k, bytes: raw.length * 2 })
-      }
-    } catch (e) { }
-    return out.sort(function (a, b) { return b.bytes - a.bytes })
+    var E = engine()
+    if (E && typeof E.scanLocalKeysSync === 'function') {
+      try {
+        var r = E.scanLocalKeysSync()
+        return (r.keys || []).map(function (x) {
+          return { k: x.key, label: x.label || x.key, kind: x.kind || 'unknown',
+            bytes: num(x.bytes), clearable: x.clearable !== false }
+        })
+      } catch (e) { }
+    }
+    var rep = cachedReport()
+    if (rep && rep.ls && Array.isArray(rep.ls.keys)) {
+      return rep.ls.keys.map(function (x) {
+        return { k: x.key, label: x.label || x.key, kind: x.kind || 'unknown',
+          bytes: num(x.bytes), clearable: x.clearable !== false }
+      })
+    }
+    return []
   }
 
-  function advise(c, cfg) {
+  function tombOf() {
+    var rep = cachedReport()
+    return (rep && rep.tomb) ? { total: num(rep.tomb.total), bytes: num(rep.tomb.bytes),
+      rows: Array.isArray(rep.tomb.rows) ? rep.tomb.rows : [] } : null
+  }
+  function idbOf() {
+    var rep = cachedReport()
+    return (rep && rep.idb) ? rep.idb : null
+  }
+  function aiCacheOf() {
+    var rep = cachedReport()
+    return (rep && rep.aiCache) ? rep.aiCache : null
+  }
+  function artifactsOf() {
+    var rep = cachedReport()
+    return (rep && rep.artifacts) ? rep.artifacts : null
+  }
+  function totalBytes() {
+    var rep = cachedReport()
+    if (rep && rep.quota && num(rep.quota.usage) > 0) return num(rep.quota.usage)
+    if (rep && rep.ls) return num(rep.ls.totalBytes)
+    return 0
+  }
+
+  function advise(c, cfg, rep) {
     var out = []
+    var tomb = rep ? rep.tomb : null
+    var idb = rep ? rep.idb : null
+    var cache = rep ? rep.aiCache : null
+    if (tomb && num(tomb.total) > 0 && num(tomb.bytes) > 20000) {
+      out.push({ level: 'warn', title: '墓碑占 ' + fmtSize(tomb.bytes),
+        body: tomb.total + ' 条删除标记还留着。它们不占学习内容，但会随同步传播 —— '
+          + '长期不清理会让"删过的东西"在别的设备反复出现。' })
+    }
+    if (cache && num(cache.kb) > 2048) {
+      out.push({ level: 'warn', title: 'AI 缓存 ' + Math.round(num(cache.kb) / 1024) + ' MB',
+        body: cache.entries + ' 条响应缓存。它可再生（清了下次重新请求），'
+          + '是**最安全的清理对象**，优先清它而不是删错题。' })
+    }
+    if (rep && rep.ls && num(rep.ls.pct) >= 80) {
+      out.push({ level: 'warn', title: 'localStorage 已用 ' + rep.ls.pct + '%',
+        body: '接近 5 MB 硬上限。满了会写入失败（表现为设置保存不上、任务加不进去）。'
+          + '先清缓存类与墓碑，再考虑删内容。' })
+    }
+    if (rep && rep.main && num(rep.main.bytes) > 0 && rep.ls && num(rep.ls.totalBytes) > 0) {
+      var share = Math.round(num(rep.main.bytes) / num(rep.ls.totalBytes) * 100)
+      if (share >= 70) {
+        out.push({ level: 'info', title: '主数据键占 ' + share + '% 的 localStorage',
+          body: '这是正常的 —— 轻数据都在主键里。要减体积应清具体集合，别整键删。' })
+      }
+    }
     if (c.photos > cfg.warnAt) {
-      out.push({ level: 'warn', title: '拍题照片偏多', body: '当前 ' + fmtCount(c.photos) + ' 张（阈值 ' + fmtCount(c.warnAt)
-        + '）。照片是体积大头：先删掉已经掌握、且解析已存成文字的那些。' })
+      out.push({ level: 'warn', title: '拍题照片偏多', body: '当前 ' + fmtCount(c.photos) + ' 张（阈值 '
+        + fmtCount(cfg.warnAt) + '）。照片是体积大头：先删掉已经掌握、且解析已存成文字的那些。' })
     }
     if (c.mistakes > cfg.warnMistakes) {
       out.push({ level: 'warn', title: '错题条目偏多', body: '当前 ' + fmtCount(c.mistakes) + ' 条（阈值 '
-        + fmtCount(c.warnMistakes) + '）。条目本身不大，但会让检索变慢 —— 按科目归档比全删更划算。' })
+        + fmtCount(cfg.warnMistakes) + '）。条目本身不大，但会让检索变慢 —— 按科目归档比全删更划算。' })
     }
-    if (c.photos > 0 && c.photos < 10) {
-      out.push({ level: 'info', title: '拍题记录还很少', body: '只有 ' + c.photos + ' 张。数据健康，不用清理。' })
+    if (idb && idb.available === false) {
+      out.push({ level: 'info', title: '读不到 IndexedDB', body: '当前环境禁用了 IDB（隐私模式或沙箱）。'
+        + '重型集合可能退回 localStorage，占用会更紧张。' })
     }
     if (!out.length) {
-      out.push({ level: 'good', title: '数据量在健康区间', body: '各集合都没过阈值。需要腾空间时再用下方统一面板按集合清理，不要批量删。' })
+      out.push({ level: 'good', title: '数据量在健康区间', body: '各集合都没过阈值，墓碑与缓存也不高。'
+        + '需要腾空间时优先清缓存类（可再生），最后才动内容。' })
     }
-    out.push({ level: 'info', title: '清理口径只有一处', body: '本页下方的面板与「设置 → 数据清理」共用 core/datamanage。'
-      + '这里不另算占用数字 —— 两处数字若不一致，以设置页为准。' })
     return out
   }
 
@@ -175,7 +307,7 @@
     if (!Array.isArray(arr)) return []
     return arr.filter(function (x) { return x && /^\d{4}-\d{2}-\d{2}$/.test(String(x.day || '')) })
       .map(function (x) { return { day: x.day, total: num(x.total), photos: num(x.photos),
-        bytes: num(x.bytes), mistakes: num(x.mistakes), at: num(x.at, Date.now()) } })
+        bytes: num(x.bytes), mistakes: num(x.mistakes), tomb: num(x.tomb), at: num(x.at, Date.now()) } })
       .sort(function (a, b) { return String(a.day).localeCompare(String(b.day)) })
       .slice(-MAX_HISTORY)
   }
@@ -184,13 +316,16 @@
     try { if (ctx && typeof ctx.data === 'function') ctx.data(K_HISTORY, out) } catch (e) { }
     return out
   }
-  function recordToday(ctx, force) {
-    var c = counts(ctx), d = detailOf(ctx)
-    var bytes = d.reduce(function (a, x) { return a + x.bytes }, 0)
+  function recordToday(ctx, force, rep) {
+    rep = rep || cachedReport()
+    var c = counts(ctx)
+    var bytes = rep ? totalBytes() : 0
+    var tomb = rep && rep.tomb ? num(rep.tomb.total) : 0
     var day = dkey(), arr = historyGet(ctx)
     var last = arr.length ? arr[arr.length - 1] : null
     if (last && last.day === day && !force) return arr
-    var rec = { day: day, total: c.total, photos: c.photos, mistakes: c.mistakes, bytes: bytes, at: Date.now() }
+    var rec = { day: day, total: c.total, photos: c.photos, mistakes: c.mistakes,
+      bytes: bytes, tomb: tomb, at: Date.now() }
     if (last && last.day === day) arr[arr.length - 1] = rec
     else arr.push(rec)
     return historySave(ctx, arr)
@@ -261,53 +396,148 @@
 
   function viewOverview(ctx, S) {
     var out = []
+    var rep = S.rep
     var c = S.c
+    if (S.repError) {
+      out.push('<div class="' + NS + 'note warn"><div><b>统一数据引擎未就绪</b>' + esc(S.repError)
+        + '。本插件**不自己算一份占用**（那会与设置页分叉），所以此刻只显示降级提示。'
+        + '刷新后重试；数据本身仍在本地存储中，没有丢。</div></div>')
+    }
     out.push('<div class="' + NS + 'hero"><h3>' + I('dashboard', '存') + ' 存储体检</h3>'
-      + '<p>与设置页「数据清理」区**同一份来源**：core/datamanage 统一面板。这里不另算占用，'
-      + '只做只读体检与趋势记录 —— 两处数字必须永远一致。</p></div>')
+      + '<p>所有数字来自 core/datamanage 的 <code>scanStorage()</code> —— 与设置页「数据清理」'
+      + '<b>同一个函数</b>，不是两份统计。上次扫描：' + esc(reportAge() || '尚未') + '。</p></div>')
+    /* KPI 全取引擎真值 */
+    var lsPct = rep && rep.ls ? num(rep.ls.pct) : 0
     out.push('<div class="' + NS + 'kpis">'
-      + [['条目总数', fmtCount(c.total)], ['拍题照片', fmtCount(c.photos)],
-        ['错题', fmtCount(c.mistakes)], ['估算体积', fmtSize(S.bytes)]].map(function (x) {
-        return '<div><b>' + esc(x[1]) + '</b><span>' + esc(x[0]) + '</span></div>'
-      }).join('') + '</div>')
-    out.push('<section class="' + NS + 'card"><h4>' + I('cpBrain', '判') + ' 体检结论</h4>'
+      + '<div><b>' + (rep ? fmtSize(num(rep.ls && rep.ls.totalBytes)) : '—') + '</b><span>localStorage 占用</span></div>'
+      + '<div><b>' + (rep ? lsPct + '%' : '—') + '</b><span>占 5MB 上限</span></div>'
+      + '<div><b>' + (rep ? fmtCount(num(rep.tomb && rep.tomb.total)) : '—') + '</b><span>墓碑条数</span></div>'
+      + '<div><b>' + (rep && rep.idb ? fmtCount(num(rep.idb.totalCount)) : '—') + '</b><span>IDB 总记录</span></div>'
+      + '</div>')
+    out.push('<div class="' + NS + 'acts">'
+      + '<button class="' + NS + 'btn pri" data-act="rescan">重新扫描</button>'
+      + '<button class="' + NS + 'btn" data-act="record">记录此刻快照</button>'
+      + '</div>')
+    out.push('<section class="' + NS + 'card" style="margin-top:12px"><h4>' + I('cpBrain', '判') + ' 体检结论</h4>'
       + S.advice.map(function (x) {
         return '<div class="' + NS + 'note ' + esc(x.level) + '"><div><b>' + esc(x.title) + '</b>' + esc(x.body) + '</div></div>'
       }).join('') + '</section>')
-    out.push('<section class="' + NS + 'card"><div class="' + NS + 'card-hd" style="display:flex;justify-content:space-between;align-items:center">'
-      + '<h4 style="margin:0">统一数据面板</h4><span class="' + NS + 'acts" style="margin:0">'
-      + '<button class="' + NS + 'btn" data-act="record">记录此刻</button></span></div>'
+    /* 一键清理（引擎 purge，带确认） */
+    var cache = aiCacheOf()
+    out.push('<section class="' + NS + 'card"><h4>' + I('cpBolt', '快') + ' 可再生的清理（优先做这些）</h4>'
+      + '<div class="' + NS + 'note info"><div><b>为什么先清这些</b>'
+      + 'AI 缓存与临时键都能再生，删了没有损失。删错题/单词才是真正的损失 —— '
+      + '按"损失从小到大"清，永远比一次清空安全。</div></div>'
+      + '<table class="' + NS + 'table"><thead><tr><th>对象</th><th>当前</th><th></th></tr></thead><tbody>'
+      + '<tr><td>AI 响应缓存</td><td>' + (cache ? cache.entries + ' 条 · ' + Math.round(num(cache.kb)) + ' KB' : '—')
+      + '</td><td><button class="' + NS + 'btn" data-act="purge-cache">清理</button></td></tr>'
+      + '<tr><td>临时 / 备份键</td><td>' + (S.ls.filter(function (x) { return x.kind === 'tmp' || x.kind === 'cache' }).length + ' 个')
+      + '</td><td><button class="' + NS + 'btn" data-act="purge-tmp">清理</button></td></tr>'
+      + '<tr><td>墓碑记录</td><td>' + (rep ? fmtCount(num(rep.tomb && rep.tomb.total)) + ' 条 · ' + fmtSize(num(rep.tomb && rep.tomb.bytes)) : '—')
+      + '</td><td><button class="' + NS + 'btn" data-act="purge-tomb">清理</button></td></tr>'
+      + '</tbody></table></section>')
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center">'
+      + '<h4 style="margin:0">统一数据面板（core/datamanage 原生 UI）</h4></div>'
       + '<div class="' + NS + 'slot" data-slot></div></section>')
     return out.join('')
   }
 
   function viewDetail(ctx, S) {
-    var max = Math.max.apply(null, S.detail.map(function (x) { return x.bytes }).concat([1]))
+    var d = S.detail
+    var max = Math.max.apply(null, d.map(function (x) { return x.bytes }).concat([1]))
     var out = []
-    out.push('<section class="' + NS + 'card"><h4>集合明细（按估算体积排序）</h4>'
-      + '<table class="' + NS + 'table"><thead><tr><th>集合</th><th>条数</th><th>估算体积</th><th>占比</th><th>说明</th></tr></thead><tbody>'
-      + S.detail.map(function (x) {
-        var pct = Math.round(x.bytes / max * 100)
-        return '<tr><td>' + esc(x.t) + '</td><td>' + fmtCount(x.n) + '</td><td>' + fmtSize(x.bytes)
-          + '</td><td><div class="' + NS + 'meter"><i style="width:' + pct + '%"></i></div></td><td>'
-          + esc(trunc(x.note, 30)) + '</td></tr>'
-      }).join('') + '</tbody></table>'
-      + '<p class="' + NS + 'tip" style="margin-top:10px">体积按 UTF-16 粗估，只用来**找大头**；'
-      + '精确占用以设置页数据区为准。删除前请确认云同步已完成。</p></section>')
+    out.push('<section class="' + NS + 'card"><h4>集合明细（引擎 colls，按体积排序）</h4>'
+      + (d.length ? '<table class="' + NS + 'table"><thead><tr><th>集合</th><th>条数</th><th>体积</th><th>占比</th><th></th></tr></thead><tbody>'
+        + d.map(function (x) {
+          var pct = Math.round(x.bytes / max * 100)
+          return '<tr><td>' + esc(x.t) + '</td><td>' + fmtCount(x.n) + '</td><td>' + fmtSize(x.bytes)
+            + '</td><td><div class="' + NS + 'meter"><i style="width:' + pct + '%"></i></div></td>'
+            + '<td><button class="' + NS + 'btn" data-act="purge-coll" data-v="' + esc(x.k) + '">清空</button></td></tr>'
+        }).join('') + '</tbody></table>' : '<div class="' + NS + 'tip">还没有扫描结果，点总览里的「重新扫描」。</div>')
+      + '<p class="' + NS + 'tip" style="margin-top:10px">体积来自引擎（与设置页完全同源）。'
+      + '「清空」会走墓碑同步 —— 清完别的设备也会同步删除。</p></section>')
     return out.join('')
   }
 
   function viewKeys(ctx, S) {
     var out = []
     var keys = S.ls
-    out.push('<section class="' + NS + 'card"><h4>localStorage 顶层键（只读）</h4>'
-      + '<p class="' + NS + 'tip">这里只列键名与估算体积，**不显示内容**（可能含个人信息）。'
-      + '清理要走设置页的统一面板，本页不提供删除按钮。</p>'
-      + (keys.length ? '<table class="' + NS + 'table"><thead><tr><th>键</th><th>估算体积</th></tr></thead><tbody>'
-        + keys.slice(0, 60).map(function (x) {
-          return '<tr><td>' + esc(trunc(x.k, 52)) + '</td><td>' + fmtSize(x.bytes) + '</td></tr>'
-        }).join('') + '</tbody></table>' : '<p class="' + NS + 'tip">读不到 localStorage（隐私模式或沙箱限制）。</p>')
-      + (keys.length > 60 ? '<p class="' + NS + 'tip">仅显示前 60 个键，共 ' + keys.length + ' 个。</p>' : '')
+    var kinds = {}
+    keys.forEach(function (x) { kinds[x.kind] = (kinds[x.kind] || 0) + 1 })
+    out.push('<section class="' + NS + 'card"><h4>localStorage 键明细（引擎 scanLocalKeysSync）</h4>'
+      + '<div class="' + NS + 'acts" style="margin:0 0 10px">'
+      + Object.keys(kinds).map(function (k) {
+        return '<span class="' + NS + 'tag">' + esc(k) + ' × ' + kinds[k] + '</span>'
+      }).join('') + '</div>'
+      + (keys.length ? '<table class="' + NS + 'table"><thead><tr><th>键 / 名称</th><th>类别</th><th>体积</th><th></th></tr></thead><tbody>'
+        + keys.slice(0, 80).map(function (x) {
+          return '<tr><td>' + esc(trunc(x.label, 40)) + '<br><span style="color:var(--text-secondary);font-size:11px">'
+            + esc(trunc(x.k, 46)) + '</span></td><td>' + esc(x.kind) + '</td><td>' + fmtSize(x.bytes) + '</td>'
+            + '<td>' + (x.clearable ? '<button class="' + NS + 'btn" data-act="purge-lskey" data-v="' + esc(x.k) + '">删除</button>'
+              : '<span class="' + NS + 'tip" style="border:0;padding:0">受保护</span>') + '</td></tr>'
+        }).join('') + '</tbody></table>' : '<div class="' + NS + 'tip">读不到 localStorage。</div>')
+      + (keys.length > 80 ? '<p class="' + NS + 'tip">仅显示前 80 个键，共 ' + keys.length + ' 个。</p>' : '')
+      + '<p class="' + NS + 'tip" style="margin-top:10px">「受保护」= 引擎标记 clearable:false 的核心键'
+      + '（如主数据键）。它们必须走集合级清理，整键删除会丢全部轻数据。</p></section>')
+    return out.join('')
+  }
+
+  /** IDB 视图：市场文案承诺的"各库各表记录数"真接上 */
+  function viewIdb(ctx, S) {
+    var idb = idbOf()
+    var out = []
+    if (!idb) {
+      out.push('<section class="' + NS + 'card"><div class="' + NS + 'tip">还没有扫描结果。</div></section>')
+      return out.join('')
+    }
+    if (idb.available === false) {
+      out.push('<section class="' + NS + 'card"><h4>IndexedDB</h4>'
+        + '<div class="' + NS + 'note info"><div><b>当前环境读不到 IDB</b>'
+        + '隐私模式或沙箱限制会导致这个结果。重型集合可能退回 localStorage，占用会更紧张。'
+        + '这不代表数据丢了。</div></div></section>')
+      return out.join('')
+    }
+    out.push('<section class="' + NS + 'card"><h4>' + I('dashboard', '库') + ' IndexedDB 各库各表（共 '
+      + fmtCount(num(idb.totalCount)) + ' 条记录）</h4>'
+      + (idb.dbs && idb.dbs.length
+        ? idb.dbs.map(function (db) {
+          return '<div style="margin-bottom:14px"><div style="font-size:12.5px;font-weight:600;margin-bottom:6px">'
+            + esc(db.label || db.db) + ' <span class="' + NS + 'tip" style="border:0;padding:0">v' + db.ver + '</span></div>'
+            + '<table class="' + NS + 'table"><thead><tr><th>表</th><th>属主</th><th>记录数</th><th></th></tr></thead><tbody>'
+            + (db.stores || []).map(function (st) {
+              return '<tr><td>' + esc(st.label || st.store) + (st.present === false ? '（未创建）' : '')
+                + '</td><td><span style="font-size:11px;color:var(--text-secondary)">' + esc(st.owner || '—') + '</span></td>'
+                + '<td>' + fmtCount(num(st.count)) + '</td>'
+                + '<td>' + (num(st.count) > 0 && st.present !== false
+                  ? '<button class="' + NS + 'btn" data-act="purge-idb" data-db="' + esc(db.db)
+                    + '" data-store="' + esc(st.store) + '" data-label="' + esc(st.label || st.store) + '">清空</button>'
+                  : '') + '</td></tr>'
+            }).join('') + '</tbody></table></div>'
+        }).join('')
+        : '<div class="' + NS + 'tip">没有已登记的 IDB 库。</div>')
+      + '<p class="' + NS + 'tip">IDB 里的数据**不随云同步恢复** —— 清空前务必确认那是可再生的'
+      + '（缓存/日志/产物），或已经导出备份。</p></section>')
+    return out.join('')
+  }
+
+  /** 墓碑视图：市场文案承诺的"墓碑统计"真接上 */
+  function viewTomb(ctx, S) {
+    var t = tombOf()
+    var out = []
+    if (!t) {
+      out.push('<section class="' + NS + 'card"><div class="' + NS + 'tip">还没有扫描结果。</div></section>')
+      return out.join('')
+    }
+    out.push('<section class="' + NS + 'card"><div style="display:flex;justify-content:space-between;align-items:center">'
+      + '<h4 style="margin:0">' + I('cpWarn', '墓') + ' 墓碑 ' + fmtCount(t.total) + ' 条 · ' + fmtSize(t.bytes) + '</h4>'
+      + '<button class="' + NS + 'btn" data-act="purge-tomb">清理全部</button></div>'
+      + '<p class="' + NS + 'tip">墓碑 = 删除标记。它们让"删除"能同步到其它设备，'
+      + '但长期不清会一直占空间，而且可能让删过的数据在未同步设备上"复活"。</p>'
+      + (t.rows.length ? '<table class="' + NS + 'table"><thead><tr><th>集合</th><th>条数</th><th>体积</th><th>最早</th></tr></thead><tbody>'
+        + t.rows.slice(0, 40).map(function (r) {
+          return '<tr><td>' + esc(labelOf(String(r.key || r.coll || ''))) + '</td><td>' + fmtCount(num(r.count || r.n))
+            + '</td><td>' + fmtSize(num(r.bytes)) + '</td><td>' + esc(String(r.oldest || r.first || '—').slice(0, 10)) + '</td></tr>'
+        }).join('') + '</tbody></table>' : '<div class="' + NS + 'tip">没有墓碑记录 —— 说明还没有跨设备的删除，或者已经清过。</div>')
       + '</section>')
     return out.join('')
   }
@@ -352,6 +582,59 @@
       + '本插件只保存**条数与体积**的逐日快照（最多 ' + MAX_HISTORY + ' 条），不保存任何条目标题、题干或图片内容。'
       + 'localStorage 扫描只列键名与长度，不读取内容到界面、不上传。</p></section>')
     return out.join('')
+  }
+
+  /* ══════════════ 4.1 执行层：所有清理都调引擎，本插件不自己删 ══════════════ */
+
+  function confirmDo(ctx, msg) {
+    try {
+      if (ctx && ctx.api && typeof ctx.api.confirm === 'function') return !!ctx.api.confirm(msg)
+    } catch (e) { }
+    try { if (typeof window !== 'undefined' && window.confirm) return !!window.confirm(msg) } catch (e) { }
+    return false
+  }
+
+  var NL = String.fromCharCode(10) + String.fromCharCode(10)
+
+  function runPurge(ctx, root, S, tag, arg) {
+    var E = engine()
+    if (!E) { toast(ctx, '统一数据引擎未就绪', 'danger'); return }
+    var fn = null, msg = '', okText = ''
+    if (tag === 'cache') {
+      fn = function () { return E.purgeLocalKeys('cache') }
+      msg = '清理 AI 响应缓存？' + NL + '缓存可再生（下次重新请求），不影响任何学习内容。'
+      okText = '缓存已清理'
+    } else if (tag === 'tmp') {
+      fn = function () { return E.purgeLocalKeys('tmp') }
+      msg = '清理临时/备份键？' + NL + '这些是迁移或备份留下的中间数据，正常不影响使用。'
+      okText = '临时键已清理'
+    } else if (tag === 'tomb') {
+      fn = function () { return E.purgeTomb('all') }
+      msg = '清理全部墓碑？' + NL + '墓碑是删除标记。清完后如果别的设备还留着这些数据，'
+        + '下次同步可能把它们带回来 —— 请确认各设备已同步过删除。'
+      okText = '墓碑已清理'
+    } else if (tag === 'idb') {
+      fn = function () { return E.purgeIdbStore(String(arg.db), String(arg.store)) }
+      msg = '清空 IndexedDB 表「' + String(arg.label || arg.store) + '」？' + NL
+        + '这条操作不可撤销，且该表的数据不会随云同步恢复。'
+      okText = 'IDB 表已清空'
+    } else if (tag === 'coll') {
+      fn = function () { return E.purgeCollection(String(arg)) }
+      msg = '清空集合「' + labelOf(String(arg)) + '」？' + NL + '会走墓碑同步到其它设备。建议先导出备份。'
+      okText = '集合已清空'
+    } else if (tag === 'lskey') {
+      fn = function () { return E.purgeLocalKey(String(arg)) }
+      msg = '删除 localStorage 键「' + String(arg) + '」？'
+      okText = '键已删除'
+    }
+    if (!fn) return
+    if (!confirmDo(ctx, msg)) return
+    var r = null
+    try { r = fn() } catch (e) { toast(ctx, '清理失败：' + ((e && e.message) || e), 'danger'); return }
+    if (r && r.ok === false) { toast(ctx, '清理失败：' + (r.msg || '未知原因'), 'danger'); return }
+    toast(ctx, (r && r.msg) || okText, 'success')
+    REP_CACHE.at = 0
+    refreshReport(root, ctx, S)
   }
 
   /** 清理决策：不同集合该用什么方式清 —— 这里只给**决策依据**，不提供第二个删除入口。
@@ -470,79 +753,143 @@
     return out.join('')
   }
 
-var VIEWS = [
+function viewDocs(ctx, S) {
+    var sec = S.docSec || 'guide'
+    var SECS = [
+      { k: 'guide', t: '清理决策', f: viewGuide },
+      { k: 'terms', t: '术语', f: viewGlossary },
+      { k: 'dict', t: '字段字典', f: viewDict },
+      { k: 'faq', t: 'FAQ', f: viewFAQ },
+    ]
+    var cur = SECS.filter(function (x) { return x.k === sec })[0] || SECS[0]
+    var out = []
+    out.push('<div class="' + NS + 'subnav">'
+      + SECS.map(function (x) {
+        return '<button class="' + NS + 'subtab' + (x.k === cur.k ? ' on' : '') + '" data-act="doc" data-v="' + x.k + '">'
+          + esc(x.t) + '</button>'
+      }).join('') + '</div>')
+    try { out.push(cur.f(ctx, S)) } catch (e) { out.push('<div class="' + NS + 'tip">渲染失败：' + esc((e && e.message) || e) + '</div>') }
+    return out.join('')
+  }
+
+  /* 说明合并：原先把「清理决策 / 术语 / 字段字典 / FAQ」做成四个平级 tab，
+   * 11 个 tab 里 4 个是纯阅读 —— 那是信息架构偷懒，不是功能丰富。现在收进一个「说明」页。 */
+  var VIEWS = [
     { k: 'overview', t: '总览', f: viewOverview },
     { k: 'detail', t: '集合明细', f: viewDetail },
-    { k: 'keys', t: '顶层键', f: viewKeys },
+    { k: 'keys', t: 'localStorage 键', f: viewKeys },
+    { k: 'idb', t: 'IndexedDB', f: viewIdb },
+    { k: 'tomb', t: '墓碑', f: viewTomb },
     { k: 'history', t: '趋势', f: viewHistory },
     { k: 'config', t: '设置', f: viewConfig },
-    { k: 'guide', t: '清理决策', f: viewGuide },
-    { k: 'terms', t: '术语', f: viewGlossary },
-    { k: 'faq', t: 'FAQ', f: viewFAQ },
-    { k: 'dict', t: '字段字典', f: viewDict },
+    { k: 'docs', t: '说明', f: viewDocs },
   ]
 
   /* ══════════════ 5. Shell ══════════════ */
 
   function stateOf(ctx) {
     var cfg = cfgGet(ctx)
+    var rep = cachedReport()
     var c = counts(ctx)
-    var d = detailOf(ctx)
-    var hist = historyGet(ctx)
+    var d = detailOf()
     var v = 'overview'
     try { if (ctx && ctx.keep && typeof ctx.keep.get === 'function') v = ctx.keep.get(K_LAST_VIEW) || v } catch (e) { }
-    return {
-      cfg: cfg, c: c, detail: d, ls: lsScan(), hist: hist,
-      bytes: d.reduce(function (a, x) { return a + x.bytes }, 0),
-      advice: advise(c, cfg),
+    return syncState({
+      cfg: cfg, c: c, detail: d, ls: lsScan(), hist: historyGet(ctx),
+      rep: rep, repError: '',
+      advice: advise(c, cfg, rep),
       view: VIEWS.some(function (x) { return x.k === v }) ? v : 'overview',
-    }
+    }, ctx)
   }
 
   function reportMD(ctx, S) {
+    var rep = S.rep
     var lines = []
     lines.push('# 存储体检报告')
     lines.push('')
     lines.push('> 生成：' + new Date().toLocaleString())
+    lines.push('> 数据来源：core/datamanage 的 scanStorage()（与设置页同一个函数）')
     lines.push('')
-    lines.push('> ⚠ 体积为 UTF-16 粗估，只用于排序找大头；精确占用以设置页数据区为准。')
-    lines.push('')
+    if (rep && rep.ls) {
+      lines.push('## 占用')
+      lines.push('')
+      lines.push('- localStorage：' + fmtSize(num(rep.ls.totalBytes)) + '（占 5MB 上限 ' + num(rep.ls.pct) + '%）')
+      if (rep.quota && num(rep.quota.quota) > 0) {
+        lines.push('- 浏览器配额：' + fmtSize(num(rep.quota.usage)) + ' / ' + fmtSize(num(rep.quota.quota)))
+      }
+      if (rep.tomb) lines.push('- 墓碑：' + num(rep.tomb.total) + ' 条 · ' + fmtSize(num(rep.tomb.bytes)))
+      if (rep.idb) lines.push('- IndexedDB：' + num(rep.idb.totalCount) + ' 条记录')
+      if (rep.aiCache) lines.push('- AI 缓存：' + num(rep.aiCache.entries) + ' 条 · ' + Math.round(num(rep.aiCache.kb)) + ' KB')
+      lines.push('')
+    }
     lines.push('## 结论')
     lines.push('')
     S.advice.forEach(function (x) { lines.push('- **' + x.title + '**：' + x.body) })
     lines.push('')
-    lines.push('## 集合明细')
-    lines.push('')
-    lines.push('| 集合 | 条数 | 估算体积 |')
-    lines.push('|---|---|---|')
-    S.detail.forEach(function (x) { lines.push('| ' + x.t + ' | ' + fmtCount(x.n) + ' | ' + fmtSize(x.bytes) + ' |') })
-    lines.push('')
-    lines.push('## 逐日快照')
-    lines.push('')
-    lines.push('| 日期 | 条目 | 照片 | 估算体积 |')
-    lines.push('|---|---|---|---|')
-    S.hist.slice().reverse().forEach(function (x) {
-      lines.push('| ' + x.day + ' | ' + fmtCount(x.total) + ' | ' + fmtCount(x.photos) + ' | ' + fmtSize(x.bytes) + ' |')
-    })
+    if (S.detail.length) {
+      lines.push('## 集合明细')
+      lines.push('')
+      lines.push('| 集合 | 条数 | 体积 |')
+      lines.push('|---|---|---|')
+      S.detail.forEach(function (x) { lines.push('| ' + x.t + ' | ' + fmtCount(x.n) + ' | ' + fmtSize(x.bytes) + ' |') })
+      lines.push('')
+    }
+    var idb = idbOf()
+    if (idb && idb.dbs && idb.dbs.length) {
+      lines.push('## IndexedDB')
+      lines.push('')
+      lines.push('| 库 | 表 | 记录数 |')
+      lines.push('|---|---|---|')
+      idb.dbs.forEach(function (db) {
+        (db.stores || []).forEach(function (st) {
+          lines.push('| ' + (db.label || db.db) + ' | ' + (st.label || st.store) + ' | ' + num(st.count) + ' |')
+        })
+      })
+      lines.push('')
+    }
+    if (S.hist.length) {
+      lines.push('## 逐日快照')
+      lines.push('')
+      lines.push('| 日期 | 条目 | 照片 | 墓碑 | 体积 |')
+      lines.push('|---|---|---|---|---|')
+      S.hist.slice().reverse().forEach(function (x) {
+        lines.push('| ' + x.day + ' | ' + fmtCount(x.total) + ' | ' + fmtCount(x.photos)
+          + ' | ' + fmtCount(x.tomb) + ' | ' + fmtSize(x.bytes) + ' |')
+      })
+    }
     return lines.join('\n')
   }
 
-  function doAct(ctx, S, root, act, value) {
+  function doAct(ctx, S, root, act, value, el) {
     if (act === 'tab' && VIEWS.some(function (x) { return x.k === value })) {
       S.view = value
       try { if (ctx && ctx.keep && typeof ctx.keep.set === 'function') ctx.keep.set(K_LAST_VIEW, value) } catch (e) { }
       render(root, ctx, S)
       return
     }
+    if (act === 'doc') { S.docSec = value; render(root, ctx, S); return }
+    if (act === 'rescan') { REP_CACHE.at = 0; toast(ctx, '正在扫描…', 'info'); refreshReport(root, ctx, S); return }
     if (act === 'record' || act === 'record-force') {
-      S.hist = recordToday(ctx, act === 'record-force')
+      recordToday(ctx, act === 'record-force')
+      S.hist = historyGet(ctx)
       toast(ctx, '已记录本机快照', 'success')
       render(root, ctx, S)
       return
     }
+    if (act === 'purge-cache') { runPurge(ctx, root, S, 'cache'); return }
+    if (act === 'purge-tmp') { runPurge(ctx, root, S, 'tmp'); return }
+    if (act === 'purge-tomb') { runPurge(ctx, root, S, 'tomb'); return }
+    if (act === 'purge-coll') { runPurge(ctx, root, S, 'coll', value); return }
+    if (act === 'purge-lskey') { runPurge(ctx, root, S, 'lskey', value); return }
+    if (act === 'purge-idb') {
+      runPurge(ctx, root, S, 'idb', { db: el && el.getAttribute('data-db'), store: el && el.getAttribute('data-store'), label: el && el.getAttribute('data-label') })
+      return
+    }
     if (act === 'export-json') {
       try {
-        ctx.api.download('存储体检_' + dkey() + '.json', JSON.stringify({ history: S.hist, detail: S.detail, counts: S.c }, null, 2), 'application/json')
+        ctx.api.download('存储体检_' + dkey() + '.json',
+          JSON.stringify({ at: new Date().toISOString(), ls: S.rep && S.rep.ls, tomb: tombOf(), idb: idbOf(),
+            aiCache: aiCacheOf(), detail: S.detail, history: S.hist }, null, 2), 'application/json')
         toast(ctx, '已导出', 'success')
       } catch (e) { toast(ctx, '导出失败：' + ((e && e.message) || e), 'danger') }
       return
@@ -566,16 +913,16 @@ var VIEWS = [
     var slot = root.querySelector('[data-slot]')
     if (!slot) return
     var mounted = false
+    var E = engine()
     try {
-      if (window.DataManage && typeof window.DataManage.mountPanel === 'function') {
-        window.DataManage.mountPanel(slot, {})
+      if (E && typeof E.mountPanel === 'function') {
+        E.mountPanel(slot, {})
         mounted = true
       }
     } catch (e) { mounted = false }
     if (!mounted) {
-      /* 降级页必须 >200 字符且可用 —— 这是 v2.1 就立下的契约，别缩回去 */
       slot.innerHTML = '<div class="card"><div class="card-title">统一数据面板暂不可用</div>'
-        + '<p class="muted-sm">core/datamanage 还没加载。上面的速览直接读本机 Store，仍然准确；'
+        + '<p class="muted-sm">core/datamanage 还没加载。上面的 KPI 同样来自它 —— 拿不到时本页显示为"—"而不是猜一个数。'
         + '需要清理时请到「设置 → 数据清理」，那里与本插件共用同一套集合注册表。'
         + '常见原因：页面刚刷新尚未完成水合，或当前处于离线状态。刷新后重试即可。</p>'
         + '<p class="muted-sm">若刷新后仍不可用，说明数据管理模块未随构建产出 —— 这不代表数据丢失，'
@@ -592,7 +939,7 @@ var VIEWS = [
       }).join('') + '</div>'
     var cur = VIEWS.filter(function (v) { return v.k === S.view })[0] || VIEWS[0]
     var body = ''
-    try { body = cur.f(ctx, S) } catch (e) { body = '<div class="' + NS + 'tip">这个视图渲染失败了：' + esc((e && e.message) || e) + '</div>' }
+    try { body = cur.f(ctx, S) } catch (e) { body = '<div class="' + NS + 'note warn">视图渲染失败：' + esc((e && e.message) || e) + '</div>' }
     root.innerHTML = '<div class="' + NS + 'page">' + header + body + '</div>'
     if (S.view === 'overview') mountSlot(root, ctx, S)
   }
@@ -600,15 +947,15 @@ var VIEWS = [
   function mount(el, ctx) {
     style(ctx)
     var S = stateOf(ctx)
-    if (S.cfg.autoRecord) recordToday(ctx, false)
     render(el, ctx, S)
+    refreshReport(el, ctx, S)
     var onClick = function (ev) {
       var t = ev.target
       for (var i = 0; i < 5 && t && t !== el; i++, t = t.parentElement) {
         var act = t.getAttribute && t.getAttribute('data-act')
         if (!act) continue
         ev.preventDefault()
-        doAct(ctx, S, el, act, t.getAttribute('data-v'))
+        doAct(ctx, S, el, act, t.getAttribute('data-v'), t)
         return
       }
     }
@@ -616,8 +963,8 @@ var VIEWS = [
       var t = ev.target
       if (!t || !t.getAttribute) return
       var act = t.getAttribute('data-act')
-      if (act === 'cfg-photos') cfgSet(ctx, { warnAt: clamp(t.value, 1, 100000, 200) })
-      else if (act === 'cfg-mistakes') cfgSet(ctx, { warnMistakes: clamp(t.value, 1, 100000, 500) })
+      if (act === 'cfg-photos') { cfgSet(ctx, { warnAt: clamp(t.value, 1, 100000, 200) }); S.advice = advise(S.c, cfgGet(ctx), S.rep); render(el, ctx, S) }
+      else if (act === 'cfg-mistakes') { cfgSet(ctx, { warnMistakes: clamp(t.value, 1, 100000, 500) }); S.advice = advise(S.c, cfgGet(ctx), S.rep); render(el, ctx, S) }
     }
     el.addEventListener('click', onClick)
     el.addEventListener('change', onChange)
@@ -627,8 +974,6 @@ var VIEWS = [
       el.innerHTML = ''
     }
   }
-
-  /* ══════════════ 6. 注册（★ 故意没有 panels） ══════════════ */
 
   var api = {
     id: PID,
@@ -690,7 +1035,7 @@ var VIEWS = [
       esc: esc, num: num, clamp: clamp, flat: flat, trunc: trunc, dkey: dkey, shiftDay: shiftDay,
       counts: counts, detailOf: detailOf, lsScan: lsScan, advise: advise, fmtSize: fmtSize,
       historyGet: historyGet, historySave: historySave, recordToday: recordToday, deltaOf: deltaOf,
-      reportMD: reportMD, mount: mount, VIEWS: VIEWS, COLLECTIONS: COLLECTIONS,
+      reportMD: reportMD, mount: mount, VIEWS: VIEWS, engine: engine, cachedReport: cachedReport,
     }
   }
 
