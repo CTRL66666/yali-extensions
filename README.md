@@ -65,7 +65,7 @@ https://raw.githubusercontent.com/CTRL66666/yali-extensions/main/plugins/<file>.
 **2026-11-21 起，插件市场里的每一支插件都从本仓拉取** —— 站点本体不再内联任何插件源码，
 也不再在 `public/plugins/` 存放副本。市场登记只剩元数据（id / 名称 / 版本 / 拉取地址）。
 
-共 28 支（含 4 支历史下架件，仍保留源码以便追溯与重装）：
+共 31 支（含 4 支历史下架件，仍保留源码以便追溯与重装）：
 
 | id | 名称 | 版本 | 状态 |
 |---|---|---|---|
@@ -76,6 +76,7 @@ https://raw.githubusercontent.com/CTRL66666/yali-extensions/main/plugins/<file>.
 | `deepseek-whale-muse` | DeepSeek 鲸鱼娘 · 原版 | 1.4.1 | 在架 |
 | `duel-arena` | 博弈刷题场 | 1.4.7 | 在架 |
 | `ear-radio` | 磨耳朵电台 | 1.1.4 | 在架 |
+| `error-pathology` | 错因病理舱 | 1.0.0 | 在架 |
 | `feynman-crystal` | 费曼晶体 | 1.4.7 | 在架 |
 | `formula-vault` | 公式军火库 | 1.3.10 | 在架 |
 | `insight-plugin` | 学习洞察 | 1.0 | 在架 |
@@ -84,9 +85,11 @@ https://raw.githubusercontent.com/CTRL66666/yali-extensions/main/plugins/<file>.
 | `orb-skin-lab` | 悬浮球换装实验室 | 2.0 | 在架 |
 | `pacing-dojo` | 时钟道场 | 1.3.0 | 在架 |
 | `paper-extract` | 试卷提取 | 1.7.9 | 在架 |
+| `past-paper-radar` | 真题情报局 | 1.0.0 | 在架 |
 | `pdf-digest` | PDF 精读提炼 | 1.1 | 在架 |
 | `prof-workshop` | 出题家 | 1.2.0 | 在架 |
 | `proof-pathfinder` | 证明寻路者 | 3.0.0 | 在架 |
+| `reading-theatre` | 英语阅读手术室 | 1.0.0 | 在架 |
 | `scoring-forge` | 采分点熔炉 | 1.5.5 | 在架 |
 | `socratic-mode` | 苏格拉底追问模式 | 1.0 | 在架 |
 | `storage-doctor` | 存储体检 | 2.0 | 在架 |
@@ -97,6 +100,14 @@ https://raw.githubusercontent.com/CTRL66666/yali-extensions/main/plugins/<file>.
 | `english-sentence` | 高分句型管家 | 1.0 | 已下架 |
 | `pomodoro-pro` | 番茄钟计时器 Pro | 1.1 | 已下架 |
 | `sprint-kicker` | 组卷冲刺鼓手 | 1.0 | 已下架 |
+
+### 学习闭环三件套
+
+- **错因病理舱**：从站内错题取样，以 12 类可解释错因形成假设，开立可证伪干预；只有独立完成的同构新题达到预设目标，才记为「已控制」。不另造题目事实源，支持 JSON 合并、恢复与一次撤销。
+- **真题情报局**：管理有来源的年份样本，分析覆盖、近期半衰期、同卷共现与 Beta(2,2) 平滑掌握度，再生成分钟严格守恒的可解释复习蓝本。频率不是命题概率，低样本与未知年份会显式标记。
+- **英语阅读手术室**：先划选可精确定位的逐字证据，再锁定答案和前置置信度，结算后揭示解析并记录干扰项陷阱。内置文章为原创示范，不冒充真题；AI 伪引无法逐字定位的 quote 会被拒绝。
+
+三件均可离线完成主流程，AI 仅作显式辅助；工作区状态通过真实 `ctx.keep.get/set` 持久化，皮肤通过 `ctx.css.add(text, key)` 交给宿主托管。
 
 > 内联时代留下的 `src/core/pluginSrc/*.js`（`?raw` 引入）与 `public/plugins/*.plugin.js`
 > 已一并迁入本仓，本体侧删除。
@@ -142,7 +153,7 @@ https://raw.githubusercontent.com/CTRL66666/yali-extensions/main/plugins/<file>.
 ```bash
 cd C:/Users/20442/Desktop/github_uppdate/_ext_repo
 
-node tools/pm.mjs list                                    # 28 支插件的版本/体积/市场版本对照
+node tools/pm.mjs list                                    # 31 支插件的版本/体积/市场版本对照
 node tools/pm.mjs check                                   # 只读体检：语法/版本锚/tag/快照一致性
 
 # 日常发版：改完插件源码，一条命令搞定（默认连站点一起构建部署）
