@@ -154,6 +154,16 @@
     + NOT_QUESTION
     + '只输出 JSON：{"pageKind":"questions","questions":[' + Q_SCHEMA + ']}'
 
+  /* 【打磨】含答案卷的答案/解析页回填：识别到答案页后另走一遍抽取，
+   * 按题号补 answer / solution（卷面题目页已带答案的不覆盖）。 */
+  let SYS_ANSWER = '你是考研试卷答案整理员。用户给你参考答案/解析页的内容（文字层或整页图片）。'
+    + '任务：按题号抽取每题的标准答案与解析，输出 JSON。'
+    + '【铁律】①只搬运卷面内容，不自行解题、不编造解析；卷面只给答案没给解析时 solution 留空。'
+    + '②no 用卷面题号；多选 answer 保留卷面写法（如 “BD”“B、D”）。'
+    + '③solution 取【详解】/【解析】主干，保留关键公式（LaTeX $...$），合并该题各小问的解析；过长可精简但不改结论。'
+    + '④本页不是答案页就输出 {"pageKind":"other","items":[]}。'
+    + '只输出 JSON：{"pageKind":"answers","items":[{"no":1,"answer":"C","solution":"【详解】…"}]}'
+
   /* 三段提示词（文字 / 视觉 / 定位）共用同一份负例清单：
    * 「什么不算题目」的类别只在一处维护，避免某一段漏掉时（定位段最容易被漏）
    * 卷头又被框回来 —— 那正是"AI 把标题当题目"的直接入口。 */
@@ -1211,7 +1221,12 @@
       if (q.answer) prev.answer = [String(prev.answer || '').trim(), String(q.answer).trim()].filter(Boolean).join('　')
       if (q.solution) prev.solution = [String(prev.solution || '').trim(), String(q.solution).trim()].filter(Boolean).join('\n')
       if (q.hasFigure) prev.hasFigure = true
-      if (q.figureKind) prev.figureKind = [prev.figureKind, q.figureKind].filter(Boolean).join('+')
+      if (q.figureKind && q.figureKind !== prev.figureKind) {
+        let fk = String(prev.figureKind || '').trim()
+        if (fk.split('+').map(function (x) { return x.trim() }).indexOf(String(q.figureKind).trim()) < 0) {
+          prev.figureKind = [fk, q.figureKind].filter(Boolean).join('+')
+        }
+      }
       if (q.figureDesc) prev.figureDesc = [prev.figureDesc, q.figureDesc].filter(Boolean).join('；')
       if (!prev.topicName && q.topicName) prev.topicName = q.topicName
       let cs = [prev.confidence, q.confidence].filter(function (v) { return typeof v === 'number' })
@@ -1250,6 +1265,43 @@
       out.push(b)
     })
     return out
+  }
+
+  /** 答案/解析页回填：按题号抽取标准答案与解析（文字层页读文字，扫描页重渲染送视觉）。
+   *  失败页只记 fail，不阻塞题目产出。 */
+  async function collectAnswerItems(pinfos, pages, opts, state, onProgress) {
+    let list = (pages || []).map(function (n) { return pinfos[n - 1] }).filter(Boolean)
+    if (!list.length) return { items: [], fail: [] }
+    let fail = []
+    let ress = await pool(list, 2, async function (p) {
+      if (state.cancelled) throw new Error('已取消')
+      if (p.kind === 'text') {
+        let text = (p.lines || []).map(function (l) { return l.text }).join('\n').slice(0, 20000)
+        return await askJson(opts.ctx, SYS_ANSWER, '【第 ' + p.no + ' 页 · 参考答案/解析页】\n' + text, null, 8192, opts.signal)
+      }
+      let scale = Math.min(1.8, 1600 / p.W)
+      let canvas = await renderPage(p.page, scale)
+      let img = canvasDataUrl(canvas, 1600, 0.72)
+      return await askJson(opts.ctx, SYS_ANSWER, '【第 ' + p.no + ' 页 · 参考答案/解析页】请按题号抽取答案与解析。', img, 8192, opts.signal)
+    }, function (d, n) { if (onProgress) onProgress(d, n) })
+    let items = []
+    ;(ress || []).forEach(function (res, i) {
+      if (!res || res.__err) { fail.push(list[i] && list[i].no); return }
+      let arr = Array.isArray(res.items) ? res.items : (Array.isArray(res.questions) ? res.questions : [])
+      arr.forEach(function (it) {
+        if (!it) return
+        let noRaw = it.no != null ? it.no : (it.questionNo != null ? it.questionNo : (it.number != null ? it.number : it.num))
+        let no = parseInt(String(noRaw == null ? '' : noRaw).replace(/[^\d]/g, ''), 10)
+        if (!isFinite(no) || no <= 0) return
+        let sol = it.solution != null ? it.solution : (it.analysis != null ? it.analysis : (it.explain != null ? it.explain : ''))
+        items.push({
+          no: no,
+          answer: String(it.answer == null ? '' : it.answer).trim(),
+          solution: String(sol == null ? '' : sol).trim(),
+        })
+      })
+    })
+    return { items: items, fail: fail.filter(Boolean) }
   }
 
   /* ---------------- 主编排 ---------------- */
@@ -1397,6 +1449,33 @@
     if (aiQs.length < beforeMerge) {
       state.mergedFrags = beforeMerge - aiQs.length
       note('缝合了 ' + (beforeMerge - aiQs.length) + ' 道被拆散的小问（同页题号回落 → 并回大题）')
+    }
+
+    /* 【打磨】答案/解析页回填：含答案卷的参考答案页不再一刀切丢掉 —— 按题号把答案/解析
+     * 补给同号题目（只填空缺，不覆盖题目页上已带出的内容；失败不阻塞题目产出）。 */
+    if (ansPages.length && aiQs.length) {
+      try {
+        let ansRes = await collectAnswerItems(pinfos, ansPages, opts, state, function (d, n) {
+          onProgress(61 + Math.round(d / Math.max(1, n) * 3), '整理答案页 ' + d + '/' + n)
+        })
+        if (ansRes.fail.length) note('答案页第 ' + ansRes.fail.join('、') + ' 页解析失败，这几页的答案未回填')
+        let byNo = {}
+        ansRes.items.forEach(function (it) { if (!byNo[it.no]) byNo[it.no] = it })
+        let filled = 0, withSol = 0
+        aiQs.forEach(function (q) {
+          if (q.no == null) return
+          let hit = byNo[+q.no]
+          if (!hit) return
+          let ch = false
+          if (hit.answer && !String(q.answer || '').trim()) { q.answer = hit.answer; q.noAnswer = false; ch = true }
+          if (hit.solution && !String(q.solution || '').trim()) { q.solution = hit.solution; ch = true }
+          if (ch) { filled++; if (hit.solution) withSol++ }
+        })
+        if (filled) note('已从答案/解析页回填 ' + filled + ' 题的标准答案' + (withSol ? '（其中 ' + withSol + ' 题含解析）' : ''))
+        else if (ansRes.items.length) note('答案/解析页抽到 ' + ansRes.items.length + ' 条，但没有同号空答案题目可回填')
+      } catch (e) {
+        if (!state.cancelled) note('答案/解析页回填失败，已保留题目页结果：' + String((e && e.message) || e).slice(0, 60))
+      }
     }
 
     if (!aiQs.length && !blocks.length) throw new Error('没有识别到任何题目')
