@@ -53,7 +53,7 @@
    * 版本必须涨 —— 已安装副本是整份源码存在 localStorage 里的。
    * 走「主.次」而不是补丁位：市场条目只记两位（见 paper-extract-plugin-1-1.test.ts
    * 那条"市场版本必须等于源码 VERSION 的前两段"），补丁位留给不改变对外行为的修。 */
-  let VERSION = '1.7.9'
+  let VERSION = '1.8.0'
   /* 【2026-10-22 站内适配 · 补注册环节】原来是 `plugin.paper` —— **只有两段**，
    * `registerAiCtx` 的格式闸直接拒（要求 `plugin.<pid>.<场景>`），于是这个插件
    * 一直是「没注册」状态：参数中心里看不到它、思考档/温度/maxTokens 的逐场景配置对它无效、
@@ -87,7 +87,7 @@
   let Q_SCHEMA = '{"no":1,"stem":"题干","type":"choice|fill|solve|essay",'
     + '"options":["A. .."],"answer":"卷面答案","solution":"卷面解析","noAnswer":true,'
     + '"topicName":"考点","score":数字或null,"star":1-5,"sourcePages":[1],"confidence":0.95,'
-    + '"hasFigure":false,"figureKind":"","figureDesc":""}'
+    + '"hasFigure":false,"figureKind":"","figureDesc":"","continuesPrev":false}'
 
   /* ---------------- 品牌字形 / 品牌砖 ----------------
    * 【2026-10-22】模块图标从「站内 fileText」换成**自己的一枚品牌砖**：四角取景框 + 卷面文字行，
@@ -137,6 +137,7 @@
     + '输出（小问文本按卷面顺序换行并入 stem），no 用大题号（“四、”→4）；'
     + '一页通常就是一到两道大题，把小问报成独立题是严重错误。'
     + NOT_QUESTION
+    + '⑦ 若这一页整页是参考答案/解析页（出现「参考答案」「答案与解析」「【详解】」「故选」），不要当题目输出：只输出 {"pageKind":"answers","questions":[]}。'
     + '只输出 JSON：{"questions":[' + Q_SCHEMA + ']}'
 
   let SYS_VISION = '你是考研试卷数字化工程师。用户给你一页试卷的高清图片（扫描/拍照/图文混排）。'
@@ -147,9 +148,15 @@
     + '⑤题干含函数图像/几何图/表格/流程图时 hasFigure=true，figureKind 填类别，figureDesc 用 ≤80 字描述图中信息。'
     + '⑥**大题与小问不可拆**：同一道大题（如“八、”）下的 1. 2. 小问连同共用配图必须合并为一道题'
     + '输出（小问换行并入 stem，no 用大题号）；把小问报成 no=1/2 的独立题是严重错误。'
+    + '⑦ 若整页是参考答案/解析页（出现「参考答案」「答案与解析」「【详解】」「故选」「答案第 N 页」等），不要当题目识别：只输出 {"pageKind":"answers","questions":[]}。'
+    + '⑧ 跨页续题：页面最上方若没有题号、直接是半句话/选项/小问/配图（承接上一页最后一题），把它单独作为一条 continuesPrev:true 的记录（no 留空）输出它的内容，不要塞给本页第一道带号题，也不要当成新题。'
+    + '⑨ 选项排在同一行也要拆成 options 数组（A. … B. … 各一项）；题干与选项分开写，别把选项塞在 stem 里。'
     + NOT_QUESTION
-    + '只输出 JSON：{"questions":[' + Q_SCHEMA + ']}'
+    + '只输出 JSON：{"pageKind":"questions","questions":[' + Q_SCHEMA + ']}'
 
+  /* 三段提示词（文字 / 视觉 / 定位）共用同一份负例清单：
+   * 「什么不算题目」的类别只在一处维护，避免某一段漏掉时（定位段最容易被漏）
+   * 卷头又被框回来 —— 那正是"AI 把标题当题目"的直接入口。 */
   let SYS_LOCATE = '你是试卷版面分析器。给你一整页试卷图片，请找出每一道题在外层页面中的位置。'
     + '要求：①按从上到下顺序，每题一条；②box 为 [x0,y0,x1,y1]，相对整页宽高的归一化坐标，取值 0-1000；'
     + '③box 必须完整包住该题题干、选项与配图/表格，左边界包含题号前缀（如“一、”“1.”），右边界包含整行公式，不侵入相邻题；'
@@ -157,13 +164,12 @@
     + '⑤**只框真正要求作答的题目**：卷首学校名/考试名称/科目名称、页眉横条、页脚页码水印、'
     + '大题标题（一、选择题）、考生须知都不是题目，一个框都不要给；'
     + '⑥一道题的高度通常不小于整页的 8% —— 你框出来的东西如果只是页面顶部一条又矮又宽的横条，那就是页眉，别框。'
-    + '⑦**小问不拆框**：同一道大题的若干小问（1. 2. (1) (2)）连同它们的共用配图算一个框、一条记录；'
-    + '一页通常一到两道大题，按小问拆成多条、各框半页是严重错误。'
-    /* 三段提示词（文字 / 视觉 / 定位）共用同一份负例清单：
-     * 「什么不算题目」的类别只在一处维护，避免某一段漏掉时（定位段最容易被漏）
-     * 卷头又被框回来 —— 那正是"AI 把标题当题目"的直接入口。 */
+    + '⑦**小问不拆框**：同一道大题的若干小问连同共用配图算一个框、一条记录；一页通常一到两道大题，按小问拆成多条是严重错误。'
+    + '⑧ 先判 pageKind：questions=试题页；answers=参考答案/解析页；other=封面/目录/空白。非questions时questions必须为[]，别框答案。'
+    + '⑨ 页顶无题号的续接题干/选项/配图（承上页末题）单独给一条：{"no":null,"continuesPrev":true,"box":[…]}，别并入本页第一题。'
+    + '⑩ 配图在右侧/下方时主 box 要把配图整块包住（figureBox 另给图框）。'
     + NOT_QUESTION
-    + '只输出 JSON：{"questions":[{"no":1,"box":[0,0,1000,1000],"hasFigure":false,"figureBox":[0,0,0,0],"confidence":0.9}]}'
+    + '只输出 JSON：{"pageKind":"questions","questions":[{"no":1,"box":[0,0,1000,1000],"hasFigure":false,"figureBox":[0,0,0,0],"continuesPrev":false,"confidence":0.9}]}'
 
   /* ---------------- 小工具 ---------------- */
   function esc(s) {
@@ -417,13 +423,16 @@
   }
   function normQuestion(q, g) {
     q = q || {}
-    let no = q.no
+    let noRaw = q.no != null ? q.no : (q.questionNo != null ? q.questionNo : (q.number != null ? q.number : q.num))
+    let no = noRaw
     if (no != null && no !== '') { let n = parseInt(String(no).replace(/[^\d]/g, ''), 10); no = isFinite(n) ? n : null } else no = null
     let opts = Array.isArray(q.options) ? q.options.filter(function (x) { return String(x || '').trim() }) .map(String) : []
     let stem = collapseGlyphWrap(stripNoise(q.stem || '')).trim()
+    /* 模型常把选项直接拼进 stem（A. …\nB. …）；拆回 options，否则选择题被误判成解答题 */
+    if (!opts.length) { let sp = splitOptionsFromStem(stem); if (sp) { stem = sp.stem; opts = sp.options } }
     let conf = q.confidence == null ? null : num(q.confidence, null)
     return {
-      no: no, stem: stem, type: inferType(q), options: opts,
+      no: no, stem: stem, type: inferType(Object.assign({}, q, { options: opts })), options: opts,
       answer: q.answer == null ? '' : String(q.answer).trim(),
       solution: q.solution == null ? '' : String(q.solution).trim(),
       noAnswer: !!q.noAnswer || !String(q.answer || '').trim(),
@@ -435,7 +444,9 @@
       confidence: conf, hasFigure: !!q.hasFigure,
       figureKind: q.figureKind == null ? '' : String(q.figureKind).trim(),
       figureDesc: q.figureDesc == null ? '' : String(q.figureDesc).trim(),
-      _groupPages: g && g.pages ? g.pages.slice() : []
+      _groupPages: g && g.pages ? g.pages.slice() : [],
+      /* 【2026-12-26】跨页续题：页面顶部无题号、承接上一页的片段，由 mergeContinuations 并回上一题 */
+      continuesPrev: q.continuesPrev === true || q.continued === true || q.continuedFromPrev === true
     }
   }
 
@@ -447,47 +458,66 @@
    * 正常连续编号（1..N 递增）原样返回，null 题号不参与回落判定。 */
   function mergeSubQuestions(qs) {
     if (!Array.isArray(qs) || qs.length < 2) return qs
-    let numbered = qs.filter(function (q) { return q && q.no != null })
-    if (numbered.length < 2) return qs
-    let seq = numbered.slice().sort(function (a, b) {
-      let pa = (a.sourcePages && a.sourcePages[0]) || 0, pb = (b.sourcePages && b.sourcePages[0]) || 0
-      return pa - pb || (a.no || 0) - (b.no || 0)
-    })
-    let restart = false
-    for (let i = 1; i < seq.length; i++) {
-      if ((seq[i].no || 0) <= (seq[i - 1].no || 0) && (seq[i].no || 0) <= 8) { restart = true; break }
-    }
-    if (!restart) return qs
-    let byPage = {}, order = []
+    /* 【2026-12-26 修·样本卷整页被缝成一题】旧判据只看"全卷任意一处题号回落"，
+     * 只要有一页（例如答案页）从 1 重新编号，就把**所有页**的题目整页缝成一道。
+     * 现在按页判定：只有**本页**题号重复/回落（或本页开头 ≤ 上一页最大题号且 ≤8）才缝本页；
+     * 其余页原样保留。正常递增编号（1..N 跨页单调）原样返回同一引用。 */
+    let order = [], byPage = {}
     qs.forEach(function (q) {
       let pg = (q && q.sourcePages && q.sourcePages[0]) || 0
       if (!byPage[pg]) { byPage[pg] = []; order.push(pg) }
       byPage[pg].push(q)
     })
+    order.sort(function (a, b) { return a - b })
+    let flagged = {}, has = false, prevMax = 0
+    order.forEach(function (pg) {
+      let g = byPage[pg]
+      let ordered = g.slice().sort(function (a, b) {
+        let sa = (a && a._aiSeq != null) ? a._aiSeq : g.indexOf(a)
+        let sb = (b && b._aiSeq != null) ? b._aiSeq : g.indexOf(b)
+        return sa - sb
+      })
+      let nums = [], prevNo = -1, restart = false, seen = {}
+      ordered.forEach(function (q) {
+        if (!q || q.no == null) return
+        let n = Number(q.no)
+        if (!isFinite(n) || n <= 0) return
+        if (seen[n] || (prevNo >= 0 && n <= prevNo && n <= 8)) restart = true
+        seen[n] = 1; prevNo = n; nums.push(n)
+      })
+      if (!nums.length) return
+      let minNum = Math.min.apply(null, nums), maxNum = Math.max.apply(null, nums)
+      if (!restart && prevMax > 0 && minNum <= prevMax && minNum <= 8) restart = true
+      if (restart) { flagged[pg] = 1; has = true }
+      if (maxNum > prevMax) prevMax = maxNum
+    })
+    if (!has) return qs
     let out = []
     order.forEach(function (pg) {
-      let g = byPage[pg].slice().sort(function (a, b) { return (a.no || 0) - (b.no || 0) })
-      if (g.length < 2) { out.push(g[0]); return }
-      let m = Object.assign({}, g[0])
-      m.stem = g.map(function (q) { return String(q.stem || '').trim() }).filter(Boolean).join('\n')
-      let optHit = g.filter(function (q) { return Array.isArray(q.options) && q.options.length })
+      let g = byPage[pg]
+      if (!flagged[pg] || g.length < 2) { g.forEach(function (q) { out.push(q) }); return }
+      let gs = g.slice().sort(function (a, b) { return (a && a.no != null ? a.no : 0) - (b && b.no != null ? b.no : 0) })
+      let m = Object.assign({}, gs[0])
+      m.stem = gs.map(function (q) { return String(q.stem || '').trim() }).filter(Boolean).join('\n')
+      let optHit = gs.filter(function (q) { return Array.isArray(q.options) && q.options.length })
       m.options = optHit.length ? optHit[0].options : []
-      m.answer = g.map(function (q) { return String(q.answer || '').trim() }).filter(Boolean).join('　')
-      m.noAnswer = g.every(function (q) { return !String(q.answer || '').trim() })
-      m.solution = g.map(function (q) { return String(q.solution || '').trim() }).filter(Boolean).join('\n')
-      m.hasFigure = g.some(function (q) { return !!q.hasFigure })
-      m.figureKind = g.map(function (q) { return q.figureKind }).filter(Boolean).join('+')
-      m.figureDesc = g.map(function (q) { return q.figureDesc }).filter(Boolean).join('；')
-      let confs = g.map(function (q) { return q.confidence == null ? 1 : q.confidence })
+      m.answer = gs.map(function (q) { return String(q.answer || '').trim() }).filter(Boolean).join('　')
+      m.noAnswer = gs.every(function (q) { return !String(q.answer || '').trim() })
+      m.solution = gs.map(function (q) { return String(q.solution || '').trim() }).filter(Boolean).join('\n')
+      m.hasFigure = gs.some(function (q) { return !!q.hasFigure })
+      m.figureKind = gs.map(function (q) { return q.figureKind }).filter(Boolean).join('+')
+      m.figureDesc = gs.map(function (q) { return q.figureDesc }).filter(Boolean).join('；')
+      let confs = gs.map(function (q) { return q.confidence == null ? 1 : q.confidence })
       m.confidence = Math.min.apply(null, confs)
-      m.topicName = g.map(function (q) { return q.topicName }).filter(Boolean).join(' / ')
+      m.topicName = gs.map(function (q) { return q.topicName }).filter(Boolean).join(' / ')
       let pages = {}
-      g.forEach(function (q) { (q.sourcePages || []).forEach(function (p) { pages[p] = 1 }) })
+      gs.forEach(function (q) { (q.sourcePages || []).forEach(function (p) { pages[p] = 1 }) })
       m.sourcePages = Object.keys(pages).map(Number).sort(function (a, b) { return a - b })
-      m._subMerged = g.length
+      m._groupPages = m.sourcePages.slice()
+      m._subMerged = gs.length
       out.push(m)
     })
-    return out.sort(function (a, b) { return ((a.sourcePages && a.sourcePages[0]) || 0) - ((b.sourcePages && b.sourcePages[0]) || 0) })
+    return out
   }
 
   /* ---------------- PDF：文字行 / 渲染 ---------------- */
@@ -981,21 +1011,35 @@
       let x1 = clamp(+b[2] || 0, 0, 1000) / 1000 * W
       let bottom = clamp(+b[3] || 0, 0, 1000) / 1000 * H
       if (x1 - x0 < 60 || bottom - top < 24) return
+      /* 先解析配图框：配图在题干右侧/下方时主 box 可能只框了文字 —— 必须把图并进裁剪框，
+       * 否则裁出来的题图缺图（用户样本卷 Q1/Q4/Q5 配图都在右侧）。 */
+      let fig = null
+      if (Array.isArray(it.figureBox) && it.figureBox.length === 4) {
+        let fb = it.figureBox
+        let fx0 = clamp(+fb[0] || 0, 0, 1000) / 1000 * W, ftop = clamp(+fb[1] || 0, 0, 1000) / 1000 * H
+        let fx1 = clamp(+fb[2] || 0, 0, 1000) / 1000 * W, fbot = clamp(+fb[3] || 0, 0, 1000) / 1000 * H
+        if (fx1 - fx0 >= 30 && fbot - ftop >= 20) fig = { page: 0, x0: fx0, top: ftop, x1: fx1, bottom: fbot }
+      }
+      if (fig) {
+        x0 = Math.min(x0, fig.x0); x1 = Math.max(x1, fig.x1)
+        top = Math.min(top, fig.top); bottom = Math.max(bottom, fig.bottom)
+      }
       /* 【v1.7.5】安全边距：视觉模型的框普遍偏紧，真机实测右缘切字（「如下图所示」被切成
        * 「下图所」）。先向外让 2.5% 页宽 / 1.5% 页高，随后 trimBoxByInk 按墨迹收回，只赚不亏。 */
       let padX = W * 0.025, padY = H * 0.015
       x0 = Math.max(0, x0 - padX); x1 = Math.min(W, x1 + padX)
       top = Math.max(0, top - padY); bottom = Math.min(H, bottom + padY)
       let box = trimBoxByInk(canvas, { x0: x0, top: top, x1: x1, bottom: bottom }, scale)
-      if (box.x1 - box.x0 > W * 0.45) { box.x0 = W * 0.06; box.x1 = W * 0.94 }
-      let fig = null
-      if (it.hasFigure && Array.isArray(it.figureBox) && it.figureBox.length === 4) {
-        let fb = it.figureBox
-        let fx0 = clamp(+fb[0] || 0, 0, 1000) / 1000 * W, ftop = clamp(+fb[1] || 0, 0, 1000) / 1000 * H
-        let fx1 = clamp(+fb[2] || 0, 0, 1000) / 1000 * W, fbot = clamp(+fb[3] || 0, 0, 1000) / 1000 * H
-        if (fx1 - fx0 >= 30 && fbot - ftop >= 20) fig = { page: 0, x0: fx0, top: ftop, x1: fx1, bottom: fbot }
-      }
-      out.push({ no: it.no != null ? +String(it.no).replace(/[^\d]/g, '') || null : null, box: box, hasFigure: !!fig, figureRects: fig ? [fig] : [], conf: num(it.confidence, 0.9) })
+      if (box.x1 - box.x0 > W * 0.95) { box.x0 = W * 0.04; box.x1 = W * 0.96 }
+      let cont = !!(it.continuesPrev === true || it.continued === true || it.continuedFromPrev === true)
+      out.push({
+        no: it.no != null ? +String(it.no).replace(/[^\d]/g, '') || null : null,
+        box: box,
+        hasFigure: !!fig || !!it.hasFigure,
+        figureRects: fig ? [fig] : [],
+        continuesPrev: cont,
+        conf: num(it.confidence, 0.9),
+      })
     })
     out.sort(function (a, b) { return a.box.top - b.box.top })
     return out
@@ -1007,8 +1051,12 @@
     let img = canvasDataUrl(canvas, 1400, 0.72)
     let res
     try {
-      res = await askJson(ctx, SYS_LOCATE, '【第 ' + pi.no + ' 页 · 整页图片】请定位本页所有题目（含配图）。', img, 3000, signal)
+      res = await askJson(ctx, SYS_LOCATE, '【第 ' + pi.no + ' 页 · 整页图片】请定位本页所有题目（含配图），并判断 pageKind。', img, 3000, signal)
     } catch (e) { res = null }
+    /* 【2026-12-26 样本卷修复】先认页面性质：答案/解析页直接跳过（旧版把答案页「1. C … 【详解】」
+     * 也框成题目，还会让题号回落判定污染全卷）。 */
+    let pk = pageKindOf(res)
+    if (pk === 'answers' || pk === 'other') return { pageKind: pk, blocks: [] }
     let raw = res && res.questions || []
     let boxes = normBoxes(raw, pi.W, pi.H, canvas, scale)
     if (!boxes.length) {
@@ -1018,13 +1066,19 @@
         b.pageEnd = pi.no
         b.segments[0].page = pi.no
       })
-      return pb
+      return { pageKind: 'questions', blocks: pb }
     }
-    return boxes.map(function (b) {
-      let seg = { page: pi.no, rect: { x0: b.box.x0, top: b.box.top, x1: b.box.x1, bottom: b.box.bottom } }
-      let figs = (b.figureRects || []).map(function (f) { return { page: pi.no, x0: f.x0, top: f.top, x1: f.x1, bottom: f.bottom } })
-      return { no: b.no, pageStart: pi.no, pageEnd: pi.no, segments: [seg], hasFigure: !!figs.length, figureRects: figs, geometry: 'vision', section: '', low: !b.no }
-    })
+    return {
+      pageKind: 'questions',
+      blocks: boxes.map(function (b) {
+        let seg = { page: pi.no, rect: { x0: b.box.x0, top: b.box.top, x1: b.box.x1, bottom: b.box.bottom } }
+        let figs = (b.figureRects || []).map(function (f) { return { page: pi.no, x0: f.x0, top: f.top, x1: f.x1, bottom: f.bottom } })
+        return {
+          no: b.no, pageStart: pi.no, pageEnd: pi.no, segments: [seg], hasFigure: !!figs.length || !!b.hasFigure,
+          figureRects: figs, geometry: 'vision', section: '', low: !b.no, continuesPrev: !!b.continuesPrev,
+        }
+      }),
+    }
   }
 
   /* ---------------- AI ---------------- */
@@ -1053,6 +1107,151 @@
     return []
   }
 
+  /** 模型声明的页面性质：answers / other / questions / ''（未表态）。 */
+  function pageKindOf(res) {
+    if (!res || typeof res !== 'object') return ''
+    let raw = res.pageKind != null ? res.pageKind : (res.pageType != null ? res.pageType : res.kind)
+    let k = String(raw == null ? '' : raw).toLowerCase().trim()
+    if (k) {
+      if (/answer|答案|解析|解答|solution|key/.test(k)) return 'answers'
+      if (/other|其他|封面|目录|答题卡|空白|cover|blank|empty/.test(k)) return 'other'
+      if (/question|题目|试题|试卷|paper/.test(k)) return 'questions'
+      return ''
+    }
+    /* 兜底：模型漏给 pageKind 但整页产出都是「1. C【详解】…故选 C」式解析条目 → 仍判答案页
+     * （扫描样本卷 P5-P11 无文字层，只靠显式字段会被模型偶发漏报混进题目） */
+    let qs = questionsOf(res)
+    if (qs.length >= 2) {
+      let ans = qs.filter(function (q) {
+        let s = String((q && (q.stem || q.solution)) || '')
+        return /【详解】|【解析】|故选\s*[A-D]/.test(s)
+      }).length
+      if (ans >= 2 || (ans >= 1 && ans === qs.length)) return 'answers'
+    }
+    return ''
+  }
+
+  /** 文字层页面：整页是参考答案/解析页 → 不许进拆题（否则答案页的「1. C」会被当题目，
+   *  还会触发 mergeSubQuestions 的题号回落把真题页也搅乱）。判据是多信号投票，宁可保守。 */
+  function looksLikeAnswerPageText(pi) {
+    if (!pi || !Array.isArray(pi.lines) || !pi.lines.length) return false
+    let texts = pi.lines.map(function (l) { return String(l.text || '').trim() }).filter(Boolean)
+    if (!texts.length) return false
+    let joined = texts.join('\n')
+    let detailN = (joined.match(/【详解】|【解析】/g) || []).length
+    let selN = (joined.match(/故选\s*[A-D]/g) || []).length
+    let answerListN = texts.filter(function (t) { return /^\s*\d{1,2}\s*[.．、]\s*[A-D]{1,4}\b/.test(t) }).length
+    if (detailN >= 2) return true
+    if (detailN >= 1 && selN >= 1) return true
+    if (answerListN >= 3) return true
+    if (/答案第\s*\d+\s*页/.test(joined)) return true
+    let head = texts.slice(0, 4).join(' ')
+    if (/(?:参考答案|参考解答|答案与解析|答案及解析|试卷答案|答案详解)/.test(head)
+        && (selN >= 1 || answerListN >= 1 || /【详解】|【解析】/.test(joined))) return true
+    return false
+  }
+
+  /** 把模型塞进 stem 里的选项行（A/B/C/D …）拆回 options 数组（只有 ≥2 项才拆）。 */
+  function splitOptionsFromStem(stem) {
+    let s = String(stem || '')
+    let lines = s.split(/\r?\n/)
+    if (lines.length < 3) return null
+    let idx = -1
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*[A-DＡ-Ｄ]\s*[.．、:：)）]\s*\S/.test(lines[i])) { idx = i; break }
+    }
+    if (idx < 1) return null
+    let opts = []
+    for (let i = idx; i < lines.length; i++) {
+      let line = lines[i].trim()
+      if (!line) continue
+      if (/^\s*[A-DＡ-Ｄ]\s*[.．、:：)）]\s*\S/.test(line)) opts.push(line)
+      else if (opts.length) opts[opts.length - 1] += ' ' + line
+      else return null
+    }
+    if (opts.length < 2) return null
+    let head = lines.slice(0, idx).join('\n').trim()
+    if (!head) return null
+    return { stem: head, options: opts }
+  }
+
+  /** 跨页续题合并：页面顶部无题号、承接上一页的片段（continuesPrev）并回上一题。
+   *  没有它：上一页最后一题缺选项/A-D，下一页顶部整段被当成新题或塞给本页第一题（样本卷第 10/12 题）。 */
+  function mergeContinuations(qs) {
+    if (!Array.isArray(qs) || qs.length < 2) return qs
+    let sorted = qs.slice().sort(function (a, b) {
+      let pa = (a && a.sourcePages && a.sourcePages[0]) || 0
+      let pb = (b && b.sourcePages && b.sourcePages[0]) || 0
+      if (pa !== pb) return pa - pb
+      let sa = (a && a._aiSeq != null) ? a._aiSeq : 0
+      let sb = (b && b._aiSeq != null) ? b._aiSeq : 0
+      return sa - sb
+    })
+    let out = []
+    function optKey(s) { return String(s || '').replace(/^\s*[A-DＡ-Ｄ]\s*[.．、:：)）]\s*/, '').replace(/\s+/g, '') }
+    sorted.forEach(function (q) {
+      let isCont = q && (q.continuesPrev === true || q.continued === true || q.continuedFromPrev === true)
+      let prev = out.length ? out[out.length - 1] : null
+      if (!isCont || !prev) { out.push(q); return }
+      if (q.stem && String(q.stem).trim()) {
+        prev.stem = String(prev.stem || '').trim() ? (String(prev.stem).trim() + '\n' + String(q.stem).trim()) : String(q.stem).trim()
+      }
+      let po = Array.isArray(prev.options) ? prev.options.slice() : []
+      let hadOpts = po.length >= 2
+      let co = Array.isArray(q.options) ? q.options.filter(function (x) { return String(x || '').trim() }).map(String) : []
+      if (co.length) {
+        let seen = {}
+        po.forEach(function (o) { seen[optKey(o)] = 1 })
+        co.forEach(function (o) { let k = optKey(o); if (!seen[k]) { seen[k] = 1; po.push(o) } })
+      }
+      prev.options = po
+      /* 上一页只有题干没选项时模型常先判成 solve；续页补回 4 个选项后必须改回 choice，
+       * 否则成卷阶段 type!=choice 会把选项丢掉 */
+      if (!hadOpts && co.length && po.length >= 2) prev.type = po.length === 4 ? 'choice' : 'solve'
+      if (q.answer) prev.answer = [String(prev.answer || '').trim(), String(q.answer).trim()].filter(Boolean).join('　')
+      if (q.solution) prev.solution = [String(prev.solution || '').trim(), String(q.solution).trim()].filter(Boolean).join('\n')
+      if (q.hasFigure) prev.hasFigure = true
+      if (q.figureKind) prev.figureKind = [prev.figureKind, q.figureKind].filter(Boolean).join('+')
+      if (q.figureDesc) prev.figureDesc = [prev.figureDesc, q.figureDesc].filter(Boolean).join('；')
+      if (!prev.topicName && q.topicName) prev.topicName = q.topicName
+      let cs = [prev.confidence, q.confidence].filter(function (v) { return typeof v === 'number' })
+      if (cs.length) prev.confidence = Math.min.apply(null, cs)
+      let pages = (prev.sourcePages || []).concat(q.sourcePages || [])
+      prev.sourcePages = pages.filter(function (v, i, a) { return a.indexOf(v) === i }).sort(function (a, b) { return a - b })
+      let gp = (prev._groupPages || []).concat(q._groupPages || [])
+      prev._groupPages = gp.filter(function (v, i, a) { return a.indexOf(v) === i })
+      prev.noAnswer = !String(prev.answer || '').trim()
+      prev._contMerged = (prev._contMerged || 0) + 1
+    })
+    return out
+  }
+
+  /** 版面块跨页续题：continuesPrev 框并进上一题的 segments（裁图自动裁两页、图不丢）。 */
+  function mergeContinuationBlocks(blocks) {
+    if (!Array.isArray(blocks) || blocks.length < 2) return blocks
+    let sorted = blocks.slice().sort(function (a, b) {
+      let pa = a.pageStart || 0, pb = b.pageStart || 0
+      if (pa !== pb) return pa - pb
+      let ta = (a.segments && a.segments[0] && a.segments[0].rect && a.segments[0].rect.top) || 0
+      let tb = (b.segments && b.segments[0] && b.segments[0].rect && b.segments[0].rect.top) || 0
+      return ta - tb
+    })
+    let out = []
+    sorted.forEach(function (b) {
+      let prev = out.length ? out[out.length - 1] : null
+      if (prev && b && (b.continuesPrev === true || b.continued === true || b.continuedFromPrev === true)) {
+        prev.segments = (prev.segments || []).concat(b.segments || [])
+        prev.pageEnd = Math.max(prev.pageEnd || prev.pageStart || 0, b.pageEnd || b.pageStart || 0)
+        prev.figureRects = (prev.figureRects || []).concat(b.figureRects || [])
+        if (b.hasFigure) prev.hasFigure = true
+        prev._contBlocks = (prev._contBlocks || 0) + 1
+        return
+      }
+      out.push(b)
+    })
+    return out
+  }
+
   /* ---------------- 主编排 ---------------- */
   async function runPipeline(doc, opts, onProgress, state) {
     /* 【v1.7.6】log 住在 mount 作用域，runPipeline 是模块级纯函数——直接调用会
@@ -1071,6 +1270,13 @@
       pinfos.push(await pageInfo(page, i))
       onProgress(3 + Math.round(i / maxPages * 7), '读取文字层 ' + i + '/' + maxPages)
     }
+    /* 【2026-12-26 样本卷修复】先做一次文字层答案页判定（「参考答案」「【详解】」「答案第 N 页」等）：
+     * 答案页不是题目页，整页跳过（旧版把答案当题目塞进卷，还因题号从 1 开始触发全卷缝合）。 */
+    state.answerPages = state.answerPages || []
+    state.otherPages = state.otherPages || []
+    pinfos.forEach(function (p) {
+      if (p.kind === 'text' && looksLikeAnswerPageText(p)) { p.skipKind = 'answers'; state.answerPages.push(p.no) }
+    })
     let scanPages = pinfos.filter(function (p) { return p.kind === 'scan' })
     onProgress(10, '切题：文字页 ' + (pinfos.length - scanPages.length) + ' / 扫描页 ' + scanPages.length)
 
@@ -1079,11 +1285,23 @@
     if (scanPages.length) {
       let loc = await pool(scanPages, 2, async function (pi) {
         try { return await locateScanPage(pi, opts.ctx, opts.signal) }
-        catch (e) { return [] }
+        catch (e) { return { pageKind: 'questions', blocks: [] } }
       }, function (d, n) { onProgress(10 + Math.round(d / n * 4), '扫描页定位 ' + d + '/' + n) })
-      loc.forEach(function (arr) { if (Array.isArray(arr)) scanBlocks = scanBlocks.concat(arr) })
-      if (!scanBlocks.length) {
-        scanPages.forEach(function (pi) {
+      loc.forEach(function (r, i) {
+        let pi = scanPages[i]
+        if (!r) return
+        let pk = r.pageKind || 'questions'
+        if (pk === 'answers' || pk === 'other') {
+          pi.skipKind = pk
+          if (pk === 'answers') state.answerPages.push(pi.no); else state.otherPages.push(pi.no)
+          return
+        }
+        if (Array.isArray(r.blocks)) scanBlocks = scanBlocks.concat(r.blocks)
+      })
+      scanBlocks = mergeContinuationBlocks(scanBlocks)
+      let activeScan = scanPages.filter(function (p) { return !p.skipKind })
+      if (!scanBlocks.length && activeScan.length) {
+        activeScan.forEach(function (pi) {
           scanBlocks.push({ no: null, pageStart: pi.no, pageEnd: pi.no, segments: [{ page: pi.no, rect: { x0: pi.W * 0.06, top: 0, x1: pi.W * 0.94, bottom: pi.H * 0.94 } }], hasFigure: false, figureRects: [], geometry: 'projection', low: true })
         })
       }
@@ -1106,6 +1324,7 @@
     let groups = []
     let cur = []
     pinfos.forEach(function (p) {
+      if (p.skipKind) return                       /* 答案/解析页：不送 AI 拆题 */
       if (p.kind === 'text') {
         cur.push(p)
         if (cur.length >= 2) { groups.push({ kind: 'text', pages: cur.slice() }); cur = [] }
@@ -1119,27 +1338,31 @@
     let aiQs = []
     state.collected = aiQs          /* v1.7.2 取消保稿：AI 阶段的原始产出也留一份引用 */
     state.failPages = state.failPages || []
-    await pool(groups, 3, async function (g) {
+    /* 【2026-12-26 确定性】旧版并发池谁先回谁先 push → aiQs 顺序随网络抖动，
+     * 跨页续题/同页碎片缝合都依赖页面顺序。现在按 groups 下标收集后顺序拍平。 */
+    let aiOut = await pool(groups, 3, async function (g) {
       if (state.cancelled) throw new Error('已取消')
       try {
-        let qs = await extractGroup(g, opts, state)
-        qs.forEach(function (q) { aiQs.push(q) })
+        return await extractGroup(g, opts, state)
       } catch (e) {
         if (g.kind === 'text') {
+          let out = []
           for (let k = 0; k < g.pages.length; k++) {
             try {
               let qs2 = await extractOnePage(g.pages[k], opts, state)
-              qs2.forEach(function (q) { aiQs.push(q) })
+              qs2.forEach(function (q) { out.push(q) })
             } catch (e2) {
               /* v1.7.2：页级失败不再吞干净 —— 记页号，跑完如实报 */
               if (!state.cancelled) state.failPages.push(g.pages[k].no)
             }
           }
-        } else if (!state.cancelled) {
-          state.failPages.push(g.pages[0] && g.pages[0].no)
+          return out
         }
+        if (!state.cancelled) state.failPages.push(g.pages[0] && g.pages[0].no)
+        return []
       }
     }, function (d, n) { onProgress(15 + Math.round(d / n * 45), 'AI 拆题 ' + d + '/' + n + ' 组') })
+    aiOut.forEach(function (qs) { if (Array.isArray(qs)) qs.forEach(function (q) { aiQs.push(q) }) })
     /* 失败页如实上报：旧版整段 catch{} 静默，用户以为全卷提取成功，题却莫名少几页 */
     if (state.failPages && state.failPages.length) {
       let fp = state.failPages.filter(function (x, i, a) { return a.indexOf(x) === i }).sort(function (a, b) { return a - b })
@@ -1147,6 +1370,26 @@
       note('注意：第 ' + fp.slice(0, 12).join('、') + (fp.length > 12 ? '…' : '') + ' 页识别失败已跳过（共 ' + fp.length + ' 页）—— 这一卷不完整，可重跑或手动补')
     }
 
+    /* 【2026-12-26】答案页兜底：若定位阶段没标出（模型没给 pageKind）、但视觉提取阶段认出
+     * 是答案/解析页，也要把它的版面块与识别产物一起剔除，别混进题目。 */
+    let ansPages = (state.answerPages || []).filter(function (x, i, a) { return a.indexOf(x) === i }).sort(function (a, b) { return a - b })
+    if (ansPages.length) {
+      let ansSet = {}
+      ansPages.forEach(function (n) { ansSet[n] = 1 })
+      blocks = blocks.filter(function (b) {
+        return !(b.segments && b.segments.length && b.segments.every(function (s) { return !!ansSet[s.page] }))
+      })
+      aiQs = aiQs.filter(function (q) {
+        return !(q.sourcePages && q.sourcePages.length && q.sourcePages.every(function (p) { return !!ansSet[p] }))
+      })
+      note('已跳过答案/解析页：第 ' + ansPages.join('、') + ' 页（共 ' + ansPages.length + ' 页）——答案页不再当题目混进卷里')
+    }
+    let otherPages = (state.otherPages || []).filter(function (x, i, a) { return a.indexOf(x) === i }).sort(function (a, b) { return a - b })
+    if (otherPages.length) note('已跳过非题目页：第 ' + otherPages.join('、') + ' 页')
+    /* 【2026-12-26】跨页续题：把上一页最后一题的续接片段（continuesPrev）并回原题 */
+    let beforeCont = aiQs.length
+    aiQs = mergeContinuations(aiQs)
+    if (aiQs.length < beforeCont) note('合并了 ' + (beforeCont - aiQs.length) + ' 条跨页续题（同一题跨页的两段并回一道）')
     /* 【v1.7.5】缝合兜底：模型把大题小问拆成独立题（no 按页重启 1,2）时，
      * 提示词未必压得住 —— 确定性地把「同页 + 题号回落」的碎片缝回一道大题。 */
     let beforeMerge = aiQs.length
@@ -1202,6 +1445,8 @@
           pages: pinfos.length, scanPages: scanPages.length,
           images: qs.filter(function (q) { return !!q.diagramImg }).length,
           imageMode: opts.imageMode, embedded: true, engine: 'paper-extract-plugin', version: VERSION,
+          answerPages: (state.answerPages || []).filter(function (x, i, a) { return a.indexOf(x) === i }).sort(function (a, b) { return a - b }),
+          otherPages: (state.otherPages || []).filter(function (x, i, a) { return a.indexOf(x) === i }).sort(function (a, b) { return a - b }),
           parked: partial ? [] : parked
         }
       }
@@ -1291,13 +1536,22 @@
     return false
   }
 
+  function noteSkippedPage(state, pk, pageNos) {
+    if (!state || !pk) return
+    if (pk === 'answers') { state.answerPages = state.answerPages || []; pageNos.forEach(function (n) { state.answerPages.push(n) }) }
+    else if (pk === 'other') { state.otherPages = state.otherPages || []; pageNos.forEach(function (n) { state.otherPages.push(n) }) }
+  }
+
   async function extractGroup(g, opts, state) {
     if (g.kind === 'text') {
       let text = g.pages.map(function (p) {
         return '【第 ' + p.no + ' 页】\n' + p.lines.map(function (l) { return l.text }).join('\n')
       }).join('\n\n').slice(0, 24000)
       let res = await askJson(opts.ctx, SYS_TEXT, text, null, 8192, opts.signal)
+      let pk = pageKindOf(res)
+      if (pk === 'answers' || pk === 'other') { noteSkippedPage(state, pk, g.pages.map(function (p) { return p.no })); return [] }
       return questionsOf(res).map(function (q) { return normQuestion(q, { pages: g.pages.map(function (p) { return p.no }) }) })
+        .map(function (q, i) { q._aiSeq = i; return q })
     }
     return await extractOnePage(g.pages[0], opts, state)
   }
@@ -1306,8 +1560,11 @@
     let scale = Math.min(1.8, 1600 / p.W)
     let canvas = await renderPage(p.page, scale)
     let img = canvasDataUrl(canvas, 1600, 0.72)
-    let res = await askJson(opts.ctx, SYS_VISION, '【第 ' + p.no + ' 页 · 整页图片】请逐题识别。', img, 8192, opts.signal)
+    let res = await askJson(opts.ctx, SYS_VISION, '【第 ' + p.no + ' 页 · 整页图片】请逐题识别（本页若是答案/解析页就只输出 pageKind=answers、questions=[]）。', img, 8192, opts.signal)
+    let pk = pageKindOf(res)
+    if (pk === 'answers' || pk === 'other') { noteSkippedPage(state, pk, [p.no]); return [] }
     return questionsOf(res).map(function (q) { return normQuestion(q, { pages: [p.no] }) })
+      .map(function (q, i) { q._aiSeq = i; return q })
   }
 
   function mergeBlocks(blocks, aiQs, pinfos) {
@@ -3242,6 +3499,14 @@
       looksTruncated: looksTruncated,
       normQuestion: normQuestion,
       mergeSubQuestions: mergeSubQuestions,
+      /* 【v1.8.0】答案/解析页识别、跨页续题、选项拆分——纯函数，单测直接打 */
+      pageKindOf: pageKindOf,
+      looksLikeAnswerPageText: looksLikeAnswerPageText,
+      splitOptionsFromStem: splitOptionsFromStem,
+      mergeContinuations: mergeContinuations,
+      mergeContinuationBlocks: mergeContinuationBlocks,
+      normBoxes: normBoxes,
+      runPipeline: runPipeline,
       openPdf: openPdf, describePdfError: describePdfError,
       /* 【第 26 期】成果整理：删题视图与统计重算也都是纯入口，
        * 「删了题统计得跟着变」「撤销要回原位」这类承诺只能在 DOM 上验，所以一并挂出来。 */
